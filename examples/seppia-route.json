@@ -1,0 +1,14 @@
+{
+  "_comment": "配合 examples/seppia-adapter.json 使用：注册一条 seppia 路由。把本对象加入 config.json 的 routes 数组，并把 id/model_path 改成你自己的模型。",
+  "id": "seppia-qwen35",
+  "name": "qwen35-seppia",
+  "engine": "seppia",
+  "port": 8003,
+  "ctx": 32768,
+  "ngl": 99,
+  "model_path": "/run/media/zhan/d/AIStore/ComfyModels/LLM/models/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf",
+  "aliases": ["qwen35", "seppia-test"],
+  "extra_vars": {
+    "drafter": "dflash2"
+  }
+}

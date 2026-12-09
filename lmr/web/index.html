@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LMR · 本地模型路由控制台</title>
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo">◈</div>
+      <div>LMR<small>Local Models Router</small></div>
+    </div>
+    <nav class="nav" id="nav">
+      <a href="#" data-page="overview" class="active"><span class="icon">▦</span>总览</a>
+      <a href="#" data-page="environment"><span class="icon">◉</span>环境检测</a>
+      <a href="#" data-page="engines"><span class="icon">⚙</span>引擎管理</a>
+      <a href="#" data-page="models"><span class="icon">▤</span>模型库</a>
+      <a href="#" data-page="routes"><span class="icon">⇄</span>路由配置</a>
+      <a href="#" data-page="benchmark"><span class="icon">◈</span>基准测试</a>
+      <a href="#" data-page="chat"><span class="icon">✦</span>对话</a>
+      <a href="#" data-page="logs"><span class="icon">≡</span>日志</a>
+      <a href="#" data-page="settings"><span class="icon">☰</span>设置</a>
+    </nav>
+    <div class="sidebar-foot">
+      <div id="gwStatus"><span class="badge gray">连接中…</span></div>
+      <div style="margin-top:8px">版本 0.1.0 · 便携模式</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- 总览 -->
+    <section class="page" id="page-overview">
+      <div class="page-head">
+        <div><h1>总览</h1><p>本地大模型多引擎统一网关 · 运行状态一览</p></div>
+        <div class="head-actions">
+          <button class="btn" onclick="refreshAll()">↻ 刷新</button>
+          <a class="btn primary" href="/chat" target="_blank">打开对话 ↗</a>
+        </div>
+      </div>
+      <div id="statusBanner" class="banner off"><div class="pulse"></div><div><b>后端未运行</b><div class="small muted" id="statusDetail">首次 API 请求会按模型自动拉起对应引擎</div></div></div>
+      <div class="grid cols-4" id="statTiles">
+        <div class="stat"><div class="label">运行状态</div><div class="value" id="stStatus">—</div><div class="sub" id="stEngine">—</div></div>
+        <div class="stat"><div class="label">活跃模型</div><div class="value" id="stModel" style="font-size:18px">—</div><div class="sub" id="stPort">—</div></div>
+        <div class="stat"><div class="label">已配置路由</div><div class="value" id="stRoutes">0</div><div class="sub">个可调用模型</div></div>
+        <div class="stat"><div class="label">累计请求</div><div class="value" id="stRequests">0</div><div class="sub" id="stTokens">0 tokens</div></div>
+      </div>
+      <div class="grid cols-2">
+        <div class="card">
+          <h2><span class="dot"></span>快速开始</h2>
+          <ol class="muted small" style="padding-left:20px;line-height:2">
+            <li>在 <b>环境检测</b> 确认引擎已安装</li>
+            <li>在 <b>引擎管理</b> 配置可执行文件（若未自动找到）</li>
+            <li>在 <b>模型库</b> 扫描模型文件</li>
+            <li>在 <b>路由配置</b> 为模型指定引擎和端口</li>
+            <li>打开 <b>对话</b> 或让 Agent 连接 <span class="kbd">/v1</span></li>
+          </ol>
+          <pre id="apiHint">base_url = http://127.0.0.1:8080/v1
+api_key  = lmrs-local（或你在设置里自定义的 token）</pre>
+        </div>
+        <div class="card">
+          <h2><span class="dot"></span>已配置路由</h2>
+          <div id="overviewRoutes"><div class="empty">还没有路由，去「路由配置」添加</div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 环境检测 -->
+    <section class="page" id="page-environment" hidden>
+      <div class="page-head"><div><h1>环境检测</h1><p>软硬件配置、GPU、已安装引擎与端口状态</p></div><div class="head-actions"><button class="btn primary" onclick="loadEnv()">↻ 重新检测</button></div></div>
+      <div id="envContent"><div class="empty">正在检测…</div></div>
+    </section>
+
+    <!-- 引擎管理 -->
+    <section class="page" id="page-engines" hidden>
+      <div class="page-head"><div><h1>引擎管理</h1><p>内置预设自动探测，自定义引擎随时接入</p></div><div class="head-actions"><button class="btn primary" onclick="openEngineModal()">+ 添加自定义引擎</button></div></div>
+      <div class="card"><div id="engineList"><div class="empty">加载中…</div></div></div>
+    </section>
+
+    <!-- 模型库 -->
+    <section class="page" id="page-models" hidden>
+      <div class="page-head"><div><h1>模型库</h1><p>扫描本机模型文件，读取 GGUF 元数据</p></div><div class="head-actions"><button class="btn primary" onclick="discoverModels()">↻ 扫描模型</button></div></div>
+      <div class="card">
+        <div class="form-row"><label>扫描目录（每行一个，留空扫描用户主目录）</label><textarea id="scanRoots" placeholder="/home/user/models&#10;D:\Models"></textarea></div>
+      </div>
+      <div class="card"><div id="modelList"><div class="empty">点击「扫描模型」开始发现本机模型文件</div></div></div>
+    </section>
+
+    <!-- 路由配置 -->
+    <section class="page" id="page-routes" hidden>
+      <div class="page-head"><div><h1>路由配置</h1><p>把模型名映射到引擎 + 模型文件 + 端口</p></div><div class="head-actions"><button class="btn primary" onclick="openRouteModal()">+ 添加路由</button></div></div>
+      <div class="card"><div id="routeList"><div class="empty">加载中…</div></div></div>
+    </section>
+
+    <!-- 基准测试 -->
+    <section class="page" id="page-benchmark" hidden>
+      <div class="page-head"><div><h1>基准测试</h1><p>同一模型切换不同引擎，实测生成速度并给出推荐</p></div></div>
+      <div class="card">
+        <h2><span class="dot"></span>测试任务</h2>
+        <p class="muted small" style="margin-bottom:14px">选择一条路由及其可用引擎，工具会依次启动并跑一段短生成，记录 tokens/s。单引擎模式下逐个测试。</p>
+        <div class="form-grid">
+          <div><label>测试模型（路由）</label><select id="benchRoute"></select></div>
+          <div><label>引擎</label><select id="benchEngine"></select></div>
+          <div><label>最大生成 token</label><input id="benchMaxTokens" type="number" value="48"></div>
+        </div>
+        <div class="form-row" style="margin-top:12px"><label>提示词</label><input id="benchPrompt" value="用一句话介绍你自己。"></div>
+        <div class="head-actions"><button class="btn" onclick="addBenchTask()">+ 加入队列</button><button class="btn primary" onclick="runBenchmark()">▶ 开始测试</button></div>
+      </div>
+      <div class="card">
+        <h2><span class="dot"></span>任务队列</h2>
+        <div id="benchQueue"><div class="empty">尚未添加任务</div></div>
+      </div>
+      <div class="card">
+        <h2><span class="dot"></span>测试结果</h2>
+        <div id="benchProgress" class="small muted" style="margin-bottom:10px"></div>
+        <div id="benchResults"><div class="empty">运行测试后显示对比结果</div></div>
+      </div>
+    </section>
+
+    <!-- 对话 -->
+    <section class="page" id="page-chat" hidden>
+      <div class="page-head"><div><h1>对话</h1><p>通过网关与当前模型对话</p></div><div class="head-actions"><a class="btn" href="/chat" target="_blank">全屏对话页 ↗</a></div></div>
+      <div class="card" style="max-width:820px">
+        <div id="chatBox" style="height:420px;overflow-y:auto;padding:10px 4px"></div>
+        <div style="display:flex;gap:8px;margin-top:10px"><input id="chatInput" placeholder="输入消息，回车发送…" onkeydown="if(event.key==='Enter')sendChat()"><button class="btn primary" onclick="sendChat()">发送</button></div>
+      </div>
+    </section>
+
+    <!-- 日志 -->
+    <section class="page" id="page-logs" hidden>
+      <div class="page-head"><div><h1>日志</h1><p>网关与引擎运行日志</p></div><div class="head-actions"><button class="btn" id="logPause" onclick="toggleLogPause()">⏸ 暂停</button><button class="btn" onclick="clearLogView()">清空视图</button><a class="btn" href="/logs/view" target="_blank">独立日志页 ↗</a></div></div>
+      <div class="card">
+        <div class="form-row" style="max-width:320px"><label>日志文件</label><select id="logFile" onchange="pollLogs(true)"></select></div>
+        <pre id="logView" style="height:480px;overflow-y:auto">加载中…</pre>
+      </div>
+    </section>
+
+    <!-- 设置 -->
+    <section class="page" id="page-settings" hidden>
+      <div class="page-head"><div><h1>设置</h1><p>网关、安全与默认参数</p></div><div class="head-actions"><button class="btn primary" onclick="saveSettings()">保存设置</button></div></div>
+      <div class="grid cols-2">
+        <div class="card">
+          <h2><span class="dot"></span>网关</h2>
+          <div class="form-grid">
+            <div><label>监听地址</label><input id="setHost" value="127.0.0.1"></div>
+            <div><label>端口</label><input id="setPort" type="number" value="8080"></div>
+            <div><label>请求超时（秒）</label><input id="setTimeout" type="number" value="600"></div>
+          </div>
+          <div class="form-row" style="margin-top:14px"><label>默认模型名</label><input id="setDefault" placeholder="留空则用请求首个可用路由"></div>
+        </div>
+        <div class="card">
+          <h2><span class="dot"></span>安全与数据</h2>
+          <div class="form-row"><label>访问令牌（留空不鉴权）</label><input id="setToken" type="password" placeholder="Bearer token"></div>
+          <div class="form-row checkbox"><input id="setLan" type="checkbox"><label for="setLan" style="margin:0">允许局域网访问（监听 0.0.0.0，建议配合 token）</label></div>
+          <div class="form-row checkbox"><input id="setBrowser" type="checkbox" checked><label for="setBrowser" style="margin:0">启动时自动打开浏览器</label></div>
+          <div class="head-actions" style="margin-top:16px">
+            <button class="btn" onclick="exportConfig()">导出配置</button>
+            <button class="btn" onclick="document.getElementById('importFile').click()">导入配置</button>
+            <input type="file" id="importFile" accept=".json" hidden onchange="importConfig(event)">
+            <button class="btn danger" onclick="resetConfig()">恢复默认</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- 引擎编辑弹窗 -->
+<div class="modal-mask" id="engineModal">
+  <div class="modal">
+    <h2 id="engineModalTitle">添加自定义引擎</h2>
+    <div class="form-grid">
+      <div><label>标识 key</label><input id="enKey" placeholder="my-engine"></div>
+      <div><label>显示名称</label><input id="enName" placeholder="My Engine"></div>
+      <div><label>可执行文件名</label><input id="enExe" placeholder="myengine"></div>
+      <div><label>可执行文件路径（选填）</label><input id="enPath" placeholder="绝对路径，留空则自动查找"></div>
+    </div>
+    <div class="form-row" style="margin-top:12px"><label>启动命令模板（变量：${exe} ${model} ${port} ${host} ${ctx} ${ngl} ${gpu_mem}）</label><textarea id="enTemplate" placeholder="${exe} serve -m ${model} --port ${port}"></textarea></div>
+    <div class="form-grid">
+      <div><label>健康检查路径</label><input id="enHealth" value="/health"></div>
+      <div><label>模型列表路径</label><input id="enModels" value="/v1/models"></div>
+      <div><label>对话路径</label><input id="enChat" value="/v1/chat/completions"></div>
+      <div><label>版本探测参数</label><input id="enVerArgs" value="--version"></div>
+    </div>
+    <div class="form-row" style="margin-top:12px"><label>说明</label><input id="enDesc"></div>
+    <div class="modal-foot"><button class="btn" onclick="closeModal('engineModal')">取消</button><button class="btn primary" onclick="saveEngine()">保存</button></div>
+  </div>
+</div>
+
+<!-- 路由编辑弹窗 -->
+<div class="modal-mask" id="routeModal">
+  <div class="modal">
+    <h2 id="routeModalTitle">添加路由</h2>
+    <input type="hidden" id="rtId">
+    <div class="form-grid">
+      <div><label>模型名（API 调用用）</label><input id="rtName" placeholder="qwen4"></div>
+      <div><label>引擎</label><select id="rtEngine"></select></div>
+      <div><label>端口</label><input id="rtPort" type="number" value="51000"></div>
+      <div><label>上下文长度</label><input id="rtCtx" type="number" value="8192"></div>
+      <div><label>GPU 层数 ngl</label><input id="rtNgl" type="number" value="99"></div>
+      <div><label>GPU 显存占比</label><input id="rtGpuMem" type="number" step="0.05" value="0.9"></div>
+    </div>
+    <div class="form-row" style="margin-top:12px"><label>模型文件路径</label><input id="rtPath" placeholder="/path/to/model.gguf"></div>
+    <div class="form-row"><label>别名（逗号分隔）</label><input id="rtAliases" placeholder="qwen,default"></div>
+    <div class="form-row"><label>额外变量（JSON，可选）</label><textarea id="rtExtra" placeholder='{"extra_args":"--no-mmap"}'></textarea></div>
+    <div class="modal-foot"><button class="btn" onclick="closeModal('routeModal')">取消</button><button class="btn primary" onclick="saveRoute()">保存</button></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="/assets/app.js"></script>
+</body>
+</html>

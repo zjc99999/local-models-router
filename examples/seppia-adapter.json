@@ -1,0 +1,17 @@
+{
+  "_comment": "seppia 自定义引擎示例 —— 复制本对象到 config.json 的 engines 数组，然后用文档中的 route 示例注册模型路由。seppia 是小众定制引擎，故不作为内置预设，而作为自定义适配器演示。",
+  "key": "seppia",
+  "name": "seppia",
+  "executable": "seppia",
+  "candidates": [
+    "~/.local/bin/seppia",
+    "/usr/local/bin/seppia"
+  ],
+  "version_args": ["--version"],
+  "start_template": "${exe} serve ${model} --drafter ${drafter} --quant kv=seal2 --embed-host --vram-budget auto --ctx ${ctx} --port ${port} --host ${host} --no-vision",
+  "health_path": "/v1/models",
+  "models_path": "/v1/models",
+  "chat_path": "/v1/chat/completions",
+  "description": "seppia: 支持 DFlash2/Native MTP 投机解码的推理服务。通过 route.extra_vars 配置 drafter 等特有参数。",
+  "docs_url": "https://github.com/DFlame-sep/seppia"
+}

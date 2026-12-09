@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>日志 · LMR</title>
+<link rel="stylesheet" href="/assets/style.css">
+<style>
+body { padding: 18px; max-width: 1200px; margin: 0 auto; }
+.toolbar { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+#view { height: calc(100vh - 130px); overflow: auto; font-size: 12px; line-height: 1.5; }
+select { width: auto; }
+</style>
+</head>
+<body>
+<div class="toolbar">
+  <a href="/" class="btn sm ghost">← 控制台</a>
+  <h2 style="font-size:18px">≡ 实时日志</h2>
+  <select id="file" onchange="poll(true)"></select>
+  <select id="lines" onchange="poll(true)"><option>100</option><option selected>300</option><option>800</option><option>2000</option></select>
+  <button class="btn sm" id="pause" onclick="togglePause()">⏸ 暂停</button>
+  <button class="btn sm" onclick="$('view').textContent=''">清空视图</button>
+  <span class="small muted" id="meta"></span>
+</div>
+<pre id="view">加载中…</pre>
+<script>
+const $ = id => document.getElementById(id);
+let paused = false;
+async function loadFiles() {
+  try {
+    const r = await fetch('/api/logs/list').then(x => x.json());
+    const cur = $('file').value;
+    $('file').innerHTML = (r.logs || []).map(f => `<option value="${f.name}">${f.name}</option>`).join('');
+    if (cur) $('file').value = cur;
+  } catch (e) {}
+}
+async function poll(reset) {
+  if (paused) return;
+  const file = $('file').value;
+  if (!file) { await loadFiles(); return poll(true); }
+  try {
+    const r = await fetch(`/api/logs/tail?file=${encodeURIComponent(file)}&lines=${$('lines').value}`).then(x => x.json());
+    $('view').textContent = (r.lines || []).join('\n');
+    $('meta').textContent = `${r.lines.length} 行 · ${(r.size/1024).toFixed(0)} KB`;
+    if (reset) $('view').scrollTop = $('view').scrollHeight;
+  } catch (e) { $('view').textContent = '错误: ' + e.message; }
+}
+function togglePause() { paused = !paused; $('pause').textContent = paused ? '▶ 继续' : '⏸ 暂停'; }
+window.addEventListener('DOMContentLoaded', () => { loadFiles(); poll(true); setInterval(() => { loadFiles(); poll(); }, 1500); });
+</script>
+</body>
+</html>
