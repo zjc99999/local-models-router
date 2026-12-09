@@ -24,6 +24,7 @@ from . import adapters as adapters_mod
 from . import config as cfg
 from . import discovery
 from . import environment
+from . import runtime as runtime_mod
 from . import stats as stats_mod
 from .process import ProcessManager
 
@@ -37,6 +38,19 @@ class Gateway:
         self.stats = stats_mod.StatsCollector()
         self._lock = threading.RLock()
         self._active: Optional[str] = None      # active route id
+        # Restore the active route from the persisted state after a gateway
+        # restart, so the dashboard can still show / stop an engine launched
+        # in a previous run.
+        state = cfg.load_state() or {}
+        persisted_pid = state.get("pid")
+        persisted_rid = state.get("active")
+        if persisted_pid and persisted_rid and self.route_by_id(persisted_rid):
+            # The engine was launched in a previous gateway run and is still
+            # alive: adopt it so the dashboard can track and stop it.
+            from .process import _pid_alive
+            if _pid_alive(int(persisted_pid)):
+                self.pm.adopt(persisted_rid, int(persisted_pid))
+                self._active = persisted_rid
         self._bench_state: dict = {"running": False, "progress": 0, "total": 0, "results": [], "error": ""}
 
     # ---------- config helpers ----------
@@ -465,6 +479,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"name": name, "lines": tail[-lines:], "size": size})
         elif path == "/api/processes":
             self.send_json(200, {"processes": g.pm.all_info(), "active": g._active})
+        elif path == "/api/runtime":
+            self.send_json(200, runtime_mod.snapshot(g.pm.all_info(), g._active, g.config.get("routes", [])))
         else:
             self.send_json(404, {"error": "not found"})
 
@@ -566,6 +582,35 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"status": "ok"})
         elif path == "/api/stop":
             self.send_json(200, g.stop_active())
+        elif path == "/api/process/kill":
+            pid = int(body.get("pid") or 0)
+            if pid <= 0:
+                self.send_json(400, {"error": "invalid pid"})
+                return
+            # Only kill a PID we actually launched, or an inference engine
+            # process detected by cmdline — never a random PID from the user.
+            from .runtime import classify, list_processes
+            managed = next((m for m in g.pm.all_info() if m.get("pid") == pid), None)
+            found = next((p for p in list_processes() if p["pid"] == pid), None)
+            allowed = bool(managed) or bool(found and classify(found["cmd"]))
+            if not allowed:
+                self.send_json(403, {"error": "PID is not a managed or recognized engine process"})
+                return
+            if managed:
+                stopped = g.pm.stop(managed["name"])
+                if g._active == managed["name"]:
+                    g._active = None
+                    cfg.save_state({"active": None, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+            else:
+                import signal
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    stopped = True
+                except (ProcessLookupError, PermissionError, OSError) as exc:
+                    stopped = False
+                    g.log(f"停止 PID {pid} 失败: {exc}")
+            g.log(f"已停止 PID {pid}（{'LMR 托管' if managed else '外部进程'}）")
+            self.send_json(200, {"status": "ok", "pid": pid, "stopped": stopped})
         elif path == "/api/benchmark":
             if g._bench_state["running"]:
                 self.send_json(409, {"error": "benchmark already running"})

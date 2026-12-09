@@ -16,6 +16,7 @@
     <nav class="nav" id="nav">
       <a href="#" data-page="overview" class="active"><span class="icon">▦</span>总览</a>
       <a href="#" data-page="environment"><span class="icon">◉</span>环境检测</a>
+      <a href="#" data-page="runtime"><span class="icon">◈</span>运行时</a>
       <a href="#" data-page="engines"><span class="icon">⚙</span>引擎管理</a>
       <a href="#" data-page="models"><span class="icon">▤</span>模型库</a>
       <a href="#" data-page="routes"><span class="icon">⇄</span>路由配置</a>
@@ -71,6 +72,36 @@ api_key  = lmrs-local（或你在设置里自定义的 token）</pre>
     <section class="page" id="page-environment" hidden>
       <div class="page-head"><div><h1>环境检测</h1><p>软硬件配置、GPU、已安装引擎与端口状态</p></div><div class="head-actions"><button class="btn primary" onclick="loadEnv()">↻ 重新检测</button></div></div>
       <div id="envContent"><div class="empty">正在检测…</div></div>
+    </section>
+
+    <!-- 运行时 -->
+    <section class="page" id="page-runtime" hidden>
+      <div class="page-head">
+        <div><h1>运行时</h1><p>正在运行的推理引擎、显存占用与启停控制</p></div>
+        <div class="head-actions">
+          <button class="btn primary" onclick="loadRuntime()">↻ 刷新</button>
+          <button class="btn danger" id="btnStopAll" onclick="stopAllEngines()">⏹ 停止全部</button>
+        </div>
+      </div>
+      <div class="grid cols-4" id="runtimeTiles">
+        <div class="stat"><div class="label">活跃引擎</div><div class="value" id="rtActive" style="font-size:18px">—</div><div class="sub" id="rtActivePort">—</div></div>
+        <div class="stat"><div class="label">显存已用</div><div class="value" id="rtVram">—</div><div class="sub" id="rtVramFree">—</div></div>
+        <div class="stat"><div class="label">引擎进程</div><div class="value" id="rtProcCount">0</div><div class="sub">含非 LMR 启动的引擎</div></div>
+        <div class="stat"><div class="label">引擎占用显存</div><div class="value" id="rtEngineVram">—</div><div class="sub">所有引擎进程合计</div></div>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <h2><span class="dot"></span>正在运行的引擎进程</h2>
+        <p class="muted small" style="margin-bottom:12px">检测到本机所有推理引擎进程（含 seppia 原生窗口）。停止后会立即释放其显存；外部进程为按 PID 精确终止。</p>
+        <div id="runtimeProcesses"><div class="empty">加载中…</div></div>
+      </div>
+      <div class="card">
+        <h2><span class="dot"></span>路由 / 一键启动</h2>
+        <div id="runtimeRoutes"><div class="empty">加载中…</div></div>
+      </div>
+      <div class="card">
+        <h2><span class="dot"></span>GPU 明细</h2>
+        <div id="runtimeGpu"><div class="empty">未检测到 NVIDIA GPU</div></div>
+      </div>
     </section>
 
     <!-- 引擎管理 -->

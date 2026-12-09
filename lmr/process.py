@@ -95,6 +95,21 @@ class ProcessManager:
         proc = self._processes.get(name)
         return proc.pid if proc else None
 
+    def adopt(self, name: str, pid: int, log_path: Optional[str] = None) -> ManagedProcess:
+        """Adopt an already-running engine process (e.g. after gateway restart).
+
+        The process keeps running detached; we only remember its PID so it can
+        be tracked and stopped later. A missing PID is recorded as dead.
+        """
+        if name in self._processes and self.is_running(name):
+            return self._processes[name]
+        managed = ManagedProcess(
+            pid=pid, name=name, log_path=log_path,
+            started_at=time.time(), popen=None,
+        )
+        self._processes[name] = managed
+        return managed
+
     def stop(self, name: str, timeout: float = 10.0) -> bool:
         """Stop process gently, then force-kill if needed."""
         proc = self._processes.get(name)

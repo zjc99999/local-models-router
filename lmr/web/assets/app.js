@@ -37,6 +37,7 @@ document.getElementById('nav').addEventListener('click', (e) => {
   $('page-' + page).hidden = false;
   a.classList.add('active');
   if (page === 'environment') loadEnv();
+  if (page === 'runtime') loadRuntime();
   if (page === 'engines') loadEngines();
   if (page === 'routes') loadRoutes();
   if (page === 'benchmark') loadBenchOptions();
@@ -117,6 +118,72 @@ async function loadEnv() {
       <div class="card"><h2><span class="dot"></span>引擎探测</h2><table><thead><tr><th>引擎</th><th>状态</th><th>可执行文件</th><th>版本</th></tr></thead><tbody>${engines}</tbody></table></div>`;
   } catch (e) { $('envContent').innerHTML = '<div class="empty">检测失败: ' + esc(e.message) + '</div>'; }
 }
+
+/* ---------- Runtime (running engines + VRAM) ---------- */
+let RUNTIME = null;
+const fmtMB = (mb) => !mb ? '—' : (mb >= 1024 ? (mb/1024).toFixed(2) + ' GB' : mb + ' MB');
+async function loadRuntime() {
+  try {
+    const r = await api('/api/runtime');
+    RUNTIME = r;
+    const active = (r.routes || []).find(x => x.active);
+    $('rtActive').textContent = active ? active.name : '—';
+    $('rtActivePort').textContent = active ? (active.engine || '') + (active.port ? ' · port ' + active.port : '') : '无活跃引擎';
+    const dev = (r.gpu && r.gpu.devices || [])[0];
+    $('rtVram').textContent = dev ? fmtMB(dev.memory_used_mb) : 'N/A';
+    $('rtVramFree').textContent = dev ? '可用 ' + fmtMB(dev.memory_free_mb) + ' / ' + fmtMB(dev.memory_total_mb) : '未检测到';
+    $('rtProcCount').textContent = (r.processes || []).length;
+    const engineVram = (r.processes || []).reduce((s, p) => s + (p.gpu_mb || 0), 0);
+    $('rtEngineVram').textContent = fmtMB(engineVram);
+    if ((r.processes || []).length) {
+      $('runtimeProcesses').innerHTML = `<table><thead><tr><th>引擎</th><th>PID</th><th>状态</th><th>端口</th><th>模型</th><th>显存</th><th>内存</th><th>来源</th><th>操作</th></tr></thead><tbody>` +
+        r.processes.map(p => `<tr>
+          <td><b>${esc(p.engine)}</b></td>
+          <td class="mono">${p.pid}</td>
+          <td>${p.active ? '<span class="badge green">活跃</span>' : '<span class="badge blue">运行中</span>'}</td>
+          <td>${p.port || '—'}</td>
+          <td class="small mono" style="max-width:220px;word-break:break-all">${esc(p.route_name || p.model_path || '—')}</td>
+          <td class="small">${fmtMB(p.gpu_mb)}</td>
+          <td class="small">${p.rss_bytes ? (p.rss_bytes/1073741824).toFixed(1)+' GB' : '—'}</td>
+          <td>${p.managed ? '<span class="badge blue">LMR</span>' : '<span class="badge gray">外部</span>'}</td>
+          <td><button class="btn sm danger" onclick='killProcess(${p.pid})'>停止</button></td>
+        </tr>`).join('') + '</tbody></table>';
+    } else {
+      $('runtimeProcesses').innerHTML = '<div class="empty">未检测到运行中的引擎进程</div>';
+    }
+    $('btnStopAll').disabled = !(r.processes || []).length;
+    $('runtimeRoutes').innerHTML = (r.routes || []).length ? `<table><thead><tr><th>模型名</th><th>引擎</th><th>端口</th><th>状态</th><th>操作</th></tr></thead><tbody>` +
+      r.routes.map(x => `<tr>
+        <td><b>${esc(x.name)}</b></td><td>${esc(x.engine || '—')}</td><td>${x.port || '—'}</td>
+        <td>${x.running ? '<span class="badge green">运行中 PID ' + x.pid + '</span>' : '<span class="badge gray">未运行</span>'}</td>
+        <td>${x.running ? `<button class="btn sm danger" onclick='killProcess(${x.pid})'>停止</button>` : `<button class="btn sm primary" onclick='useRoute(${JSON.stringify(x.name)});loadRuntime()'>启动</button>`}</td>
+      </tr>`).join('') + '</tbody></table>' : '<div class="empty">还没有路由，去「路由配置」添加</div>';
+    if (r.gpu && r.gpu.devices && r.gpu.devices.length) {
+      $('runtimeGpu').innerHTML = r.gpu.devices.map(d =>
+        `<div style="margin-bottom:12px"><b>GPU ${d.index} · ${esc(d.name)}</b>
+          <div class="small muted">总 ${fmtMB(d.memory_total_mb)} · 已用 ${fmtMB(d.memory_used_mb)} · 可用 ${fmtMB(d.memory_free_mb)}</div>
+          <div style="margin-top:6px">${(d.processes || []).map(p => `<span class="badge gray" style="margin-right:6px">PID ${p.pid} · ${fmtMB(p.used_mb)}</span>`).join('') || '<span class="small muted">无进程占用</span>'}</div>
+        </div>`).join('');
+    }
+  } catch (e) { $('runtimeProcesses').innerHTML = '<div class="empty">加载失败: ' + esc(e.message) + '</div>'; }
+}
+async function killProcess(pid) {
+  if (!confirm('停止 PID ' + pid + ' 并释放其显存？')) return;
+  try { await post('/api/process/kill', { pid }); toast('已停止 PID ' + pid); loadRuntime(); refreshAll(); }
+  catch (e) { toast('停止失败: ' + e.message); }
+}
+async function stopAllEngines() {
+  const procs = (RUNTIME && RUNTIME.processes) || [];
+  if (!procs.length || !confirm('停止全部 ' + procs.length + ' 个引擎进程？')) return;
+  let fail = 0;
+  for (const p of procs) {
+    try { await post('/api/process/kill', { pid: p.pid }); } catch (e) { fail++; }
+  }
+  toast(fail ? '已停止，' + fail + ' 个失败' : '全部已停止');
+  loadRuntime(); refreshAll();
+}
+// Live refresh while the runtime page is open.
+setInterval(() => { if (typeof document !== 'undefined' && !$('page-runtime').hidden) loadRuntime(); }, 5000);
 
 /* ---------- Engines ---------- */
 async function loadEngines() {
