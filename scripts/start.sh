@@ -11,6 +11,8 @@ if ! command -v "$PYTHON" >/dev/null 2>&1; then
   exit 1
 fi
 
+# lmr 包未提供 __main__.py；实际 CLI 入口在 lmr/cli.py:main()。
+# 用 -m lmr.cli 启动（cli.py 底部有 if __name__ == "__main__": main()）。
 ARGS=(serve)
 HOST=""
 while [[ $# -gt 0 ]]; do
@@ -31,4 +33,4 @@ if [[ "${NO_BROWSER:-0}" == "1" && "${ARGS[0]}" == "serve" ]]; then
 fi
 
 echo "LMR 目录: $DIR"
-exec "$PYTHON" -m lmr "${ARGS[@]}"
+exec "$PYTHON" -m lmr.cli "${ARGS[@]}"
