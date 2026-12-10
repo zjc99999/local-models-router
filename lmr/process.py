@@ -166,9 +166,16 @@ def _terminate_pid(pid: int, popen: Optional[subprocess.Popen], timeout: float) 
     if not _pid_alive(pid):
         return False
     if IS_WINDOWS:
+        # taskkill /T also terminates children. Engine launchers (seppia,
+        # strata, llama router) spawn workers; without /T the child keeps the
+        # port bound and VRAM allocated after LMR considers the engine stopped.
         try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=15, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
             pass
     else:
         # Kill the whole process group started with start_new_session=True.
@@ -182,13 +189,7 @@ def _terminate_pid(pid: int, popen: Optional[subprocess.Popen], timeout: float) 
     deadline = time.time() + timeout
     while time.time() < deadline and _pid_alive(pid):
         time.sleep(0.1)
-    if _pid_alive(pid):
-        if IS_WINDOWS:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
-        else:
+    if _pid_alive(pid) and not IS_WINDOWS:
             try:
                 os.killpg(os.getpgid(pid), signal.SIGKILL)
             except OSError:

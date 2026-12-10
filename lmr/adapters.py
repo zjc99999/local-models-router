@@ -7,7 +7,9 @@ command template without touching code.
 """
 import json
 import os
+import shlex
 import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -31,11 +33,28 @@ class EngineAdapter:
     description: str = ""
     docs_url: str = ""
 
+    def _is_executable_file(self, path: Path) -> bool:
+        """Check a file is runnable on this OS.
+
+        On Windows os.access(X_OK) returns True for every existing file, so
+        guard by the executable extensions declared in PATHEXT instead.
+        """
+        if not path.is_file():
+            return False
+        if os.name == "nt":
+            suffixes = {
+                s.lower().strip()
+                for s in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
+                if s.strip()
+            }
+            return path.suffix.lower() in suffixes
+        return os.access(path, os.X_OK)
+
     def resolved_executable(self, explicit: str = "") -> Optional[str]:
         """Find the engine binary: explicit path > PATH > common locations."""
         if explicit:
             p = Path(explicit).expanduser()
-            if p.is_file() and os.access(p, os.X_OK):
+            if self._is_executable_file(p):
                 return str(p.resolve())
             return None
         found = shutil.which(self.executable)
@@ -49,9 +68,9 @@ class EngineAdapter:
             for match in matches:
                 if match.is_dir():
                     for entry in sorted(match.iterdir()):
-                        if entry.is_file() and entry.name.lower().startswith(self.executable.lower()) and os.access(entry, os.X_OK):
+                        if entry.name.lower().startswith(self.executable.lower()) and self._is_executable_file(entry):
                             return str(entry.resolve())
-                elif match.is_file() and os.access(match, os.X_OK):
+                elif self._is_executable_file(match):
                     return str(match.resolve())
         return None
 
@@ -72,17 +91,78 @@ class EngineAdapter:
         except (OSError, subprocess.SubprocessError):
             return ""
 
+    @staticmethod
+    def _split_command(text: str) -> List[str]:
+        """Split a rendered command line into argv.
+
+        POSIX uses shlex.split (POSIX quote/backslash semantics). Windows must
+        NOT use shlex: its backslash-as-escape rule mangles paths like
+        ``D:\\models\\foo.gguf`` into ``D:modelsfoo.gguf``. Windows tokenizing
+        keeps backslashes verbatim and only honours double quotes as grouping.
+        """
+        if os.name != "nt":
+            return shlex.split(text)
+        args: List[str] = []
+        current: List[str] = []
+        in_quotes = False
+        # Only a token's leading quote is grouping; a quote inside a token
+        # (e.g. C:\Program" Files"\ollama.exe) is literal.
+        at_token_start = True
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch == '"':
+                if in_quotes:
+                    # Closing a quoted group; the group was opened by a quote
+                    # at token start, so this quote is not part of argv.
+                    in_quotes = False
+                elif at_token_start:
+                    # Opening a quoted group.
+                    in_quotes = True
+                    at_token_start = False
+                else:
+                    # Quote inside an unquoted token is literal.
+                    current.append(ch)
+                i += 1
+                continue
+            if ch.isspace() and not in_quotes:
+                if current:
+                    args.append("".join(current))
+                    current = []
+                at_token_start = True
+                i += 1
+                continue
+            current.append(ch)
+            at_token_start = False
+            i += 1
+        if current:
+            args.append("".join(current))
+        return args
+
     def build_command(self, ctx: Dict[str, object]) -> List[str]:
         """Render start_template with ${var} placeholders into argv."""
-        import shlex
-
         rendered = self.start_template
         for key, value in ctx.items():
             rendered = rendered.replace("${" + key + "}", str(value))
-        try:
-            return shlex.split(rendered)
-        except ValueError as exc:
-            raise ValueError(f"invalid start template for {self.key}: {exc}") from exc
+        args = self._split_command(rendered)
+        # A stray ${var} (e.g. a route kept an old variable like ${size}/${drafting})
+        # would be passed literally and confuse the engine. Drop those flags.
+        import re as _re
+        cleaned = []
+        skip = False
+        for arg in args:
+            if skip:
+                skip = False
+                continue
+            if _re.search(r"\$\{[^}]+\}", arg):
+                # if the previous token is a flag like --model, drop it too
+                if cleaned and cleaned[-1].startswith("-"):
+                    cleaned.pop()
+                skip = True
+                continue
+            cleaned.append(arg)
+        return cleaned
 
 
 BUILTIN_ADAPTERS: Dict[str, EngineAdapter] = {
@@ -92,14 +172,16 @@ BUILTIN_ADAPTERS: Dict[str, EngineAdapter] = {
         executable="llama-server",
         candidates=[
             "~/app/llama/bin/*/llama-server",
+            "~/app/llama/bin/llama-b*/llama-server",
+            "~/app/llama/bin/llama-b13071/llama-server",
             "~/llama.cpp/build/bin/llama-server",
             "~/.local/bin/llama-server",
             "/usr/local/bin/llama-server",
             "C:/llama/bin/llama-server.exe",
         ],
         start_template=(
-            "${exe} -m ${model} --port ${port} --host ${host} "
-            "-c ${ctx} -ngl ${ngl}"
+            '"${exe}" -m "${model}" --port ${port} --host ${host} '
+            "-c ${ctx} -ngl ${ngl} ${moe_flags}"
         ),
         description="llama.cpp server, the most widely used GGUF engine.",
         docs_url="https://github.com/ggml-org/llama.cpp",
@@ -124,7 +206,7 @@ BUILTIN_ADAPTERS: Dict[str, EngineAdapter] = {
         candidates=["~/.local/bin/vllm", "/usr/local/bin/vllm"],
         version_args=["--version"],
         start_template=(
-            "${exe} serve ${model} --port ${port} --host ${host} "
+            '"${exe}" serve "${model}" --port ${port} --host ${host} '
             "--max-model-len ${ctx} --gpu-memory-utilization ${gpu_mem}"
         ),
         description="High-throughput GPU inference server (Python entry point).",
@@ -136,7 +218,7 @@ BUILTIN_ADAPTERS: Dict[str, EngineAdapter] = {
         executable="lms",
         candidates=["~/.lmstudio/bin/lms", "/usr/local/bin/lms", "C:/Users/*/AppData/Local/Programs/LM Studio/lms.exe"],
         version_args=["version"],
-        start_template="${exe} server --port ${port} --model ${model}",
+        start_template='"${exe}" server --port ${port} --model "${model}"',
         description="LM Studio CLI (lms) local server.",
         docs_url="https://lmstudio.ai",
     ),

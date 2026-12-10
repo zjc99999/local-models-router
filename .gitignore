@@ -20,3 +20,7 @@ Thumbs.db
 dist/
 build/
 *.spec
+
+# 本机调试产物 / 下载缓存（不随发行版发布）
+.strata-mirror/
+backups/

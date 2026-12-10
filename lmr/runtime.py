@@ -3,8 +3,9 @@
 Lists every inference-engine process on the machine (not just those launched
 by LMR), so the user can see what is holding VRAM and stop it. GPU memory is
 read from ``nvidia-smi`` when available; process enumeration uses ``ps`` on
-Unix and ``wmic`` on Windows. No third-party dependencies.
+Unix and PowerShell CIM on Windows. No third-party dependencies.
 """
+import json
 import os
 import platform
 import shutil
@@ -16,12 +17,13 @@ from typing import Dict, List, Optional
 # itself can never be mistaken for a stoppable engine process.
 ENGINE_PATTERNS = [
     ("seppia", "seppia"),
+    ("strata", "strata.py"),
     ("llama.cpp", "llama-server"),
     ("ollama", "ollama"),
     ("vllm", "vllm"),
     ("sglang", "sglang"),
 ]
-SELF_MARKERS = ("lmr.cli", "lmr.gateway", "python3 -m lmr", "python -m lmr")
+SELF_MARKERS = ("lmr.cli", "lmr.gateway", "python3 -m lmr", "python -m lmr", "py -m lmr")
 
 
 def _run(cmd: List[str], timeout: int = 5) -> str:
@@ -37,6 +39,11 @@ def classify(cmd: str) -> Optional[str]:
     low = (cmd or "").lower()
     if not low or any(marker in low for marker in SELF_MARKERS):
         return None
+    # Two-layer llama router: the router process carries --models-preset and
+    # listens on the gateway port; child backends carry --alias. Distinguish
+    # them so the runtime table shows the role instead of two identical rows.
+    if "--models-preset" in low or "--models-dir" in low:
+        return "llama.cpp-router"
     for key, pattern in ENGINE_PATTERNS:
         if pattern in low:
             return key
@@ -47,28 +54,49 @@ def list_processes() -> List[dict]:
     """Enumerate running engine processes: {pid, ppid, rss_bytes, etime, cmd}."""
     processes: List[dict] = []
     if os.name == "nt":
-        out = _run(["wmic", "process", "get", "ProcessId,ParentProcessId,WorkingSetSize,CommandLine", "/format:csv"], timeout=8)
-        lines = [line.strip() for line in out.splitlines() if line.strip()]
-        for line in lines[1:]:
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) < 4:
+        # WMIC is removed from modern Windows 11 / Server 2025. Use PowerShell
+        # CIM, which ships with every supported Windows version. Serialize to
+        # compact JSON so command lines containing commas/newlines/quotes are
+        # parsed safely (CSV splitting breaks on those).
+        ps = ("Get-CimInstance Win32_Process | Select-Object "
+              "ProcessId,ParentProcessId,WorkingSetSize,CommandLine | "
+              "ConvertTo-Json -Compress")
+        out = _run([
+            "powershell", "-NoProfile", "-NonInteractive", "-Command", ps
+        ], timeout=15).lstrip("\ufeff")
+        try:
+            data = json.loads(out) if out.strip() else []
+        except (ValueError, TypeError):
+            data = []
+        if isinstance(data, dict):
+            data = [data]
+        for item in data:
+            if not isinstance(item, dict):
                 continue
             try:
-                pid = int(parts[-3]); ppid = int(parts[-2]); rss = int(parts[-1])
-            except ValueError:
+                pid = int(item.get("ProcessId", 0))
+                ppid = int(item.get("ParentProcessId", 0))
+                rss = int(item.get("WorkingSetSize", 0) or 0)
+            except (ValueError, TypeError):
                 continue
-            cmd = ",".join(parts[:-3])
-            processes.append({"pid": pid, "ppid": ppid, "rss_bytes": rss, "etime": "", "cmd": cmd})
+            processes.append({"pid": pid, "ppid": ppid, "rss_bytes": rss,
+                              "etime": "", "cmd": item.get("CommandLine") or ""})
     else:
-        out = _run(["ps", "-eo", "pid=,ppid=,etime=,rss=,args="], timeout=8)
+        out = _run(["ps", "-eo", "pid=,ppid=,stat=,etime=,rss=,args="], timeout=8)
         for line in out.splitlines():
-            parts = line.strip().split(None, 4)
-            if len(parts) < 5:
+            parts = line.strip().split(None, 5)
+            if len(parts) < 6:
+                continue
+            # Skip zombies/defunct and other dead states: they hold no VRAM and
+            # must not be reported as "running" engines in the console.
+            state = parts[2]
+            if state.startswith("Z") or state.startswith("X") or state.startswith("x"):
                 continue
             try:
-                pid = int(parts[0]); ppid = int(parts[1]); rss = int(parts[3]) * 1024
+                pid = int(parts[0]); ppid = int(parts[1]); rss = int(parts[4]) * 1024
             except ValueError:
                 continue
+            parts = [parts[0], parts[1], parts[3], parts[4], parts[5]]
             processes.append({"pid": pid, "ppid": ppid, "rss_bytes": rss, "etime": parts[2], "cmd": parts[4]})
     return processes
 

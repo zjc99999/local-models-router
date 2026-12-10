@@ -97,6 +97,10 @@ def cmd_env(g: Gateway, args) -> None:
 
 
 def cmd_serve(g: Gateway, args) -> None:
+    # ② 启动自动发现：按配置扫描模型目录并补进路由
+    added = g.auto_discover_models()
+    if added:
+        print(f"启动自动发现：新增 {added} 条路由", flush=True)
     configured_host = g.config["gateway"].get("host", "127.0.0.1")
     # allow_lan=true means bind all interfaces unless an explicit host is given.
     if (not args.host) and g.config.get("security", {}).get("allow_lan"):

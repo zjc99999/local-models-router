@@ -36,12 +36,15 @@ def _read_array(data: bytes, offset: int):
     Array-of-array is illegal in GGUF, so nested arrays are skipped defensively
     to avoid unbounded recursion on malformed metadata.
     """
-    count = struct.unpack_from("<Q", data, offset)[0]
-    offset += 8
+    # GGUF array layout: uint32 element type FIRST, then uint64 count.
     if offset + 4 > len(data):
         return [], offset
     elem_type = struct.unpack_from("<I", data, offset)[0]
     offset += 4
+    if offset + 8 > len(data):
+        return [], offset
+    count = struct.unpack_from("<Q", data, offset)[0]
+    offset += 8
     reader = GGUF_VALUE_READERS.get(elem_type)
     if reader is None or elem_type == 9:
         return [], offset
@@ -80,10 +83,9 @@ def read_gguf_metadata(path: str, max_bytes: int = 8 * 1024 * 1024) -> Dict[str,
             n_kv = struct.unpack_from("<I", data, offset)[0]
             offset += 4
         result["tensor_count"] = n_tensors
-        keep = {
-            "general.architecture", "general.name", "general.quantization_version",
-            "general.file_type", "tokenizer.ggml.model",
-        }
+        # First pass: read ALL key/value pairs into a raw dict. Two passes avoid
+        # depending on where "general.architecture" happens to sit in the header.
+        raw: Dict[str, object] = {}
         for _ in range(min(n_kv, 5000)):
             if offset + 8 > len(data):
                 break
@@ -99,13 +101,28 @@ def read_gguf_metadata(path: str, max_bytes: int = 8 * 1024 * 1024) -> Dict[str,
                 value, offset = reader(data, offset)
             except (struct.error, IndexError, RecursionError, UnicodeDecodeError, ValueError):
                 break
-            if key in keep:
-                result[key] = value
-            elif isinstance(key, str) and re.match(
-                r"^(llama|qwen35|qwen3|qwen2|deepseek2|gemma|mistral|phi3|smollm2|stablelm|mixtral)\.", key
-            ):
-                if any(k in key for k in ("block_count", "embedding_length", "feed_forward_length",
-                                           "expert_count", "expert_used_count", "attention.head_count")):
+            raw[key] = value
+        # Second pass: keep the general keys plus structural keys of whatever
+        # architecture this GGUF declares (qwen4exp / qwen35moe / llama / …).
+        keep = {
+            "general.architecture", "general.name", "general.quantization_version",
+            "general.file_type", "tokenizer.ggml.model",
+        }
+        for key in keep:
+            if key in raw:
+                result[key] = raw[key]
+        arch_name = raw.get("general.architecture")
+        if isinstance(arch_name, str) and arch_name:
+            prefix = arch_name + "."
+            structural = (
+                "block_count", "embedding_length", "feed_forward_length",
+                "expert_count", "expert_used_count", "context_length",
+                "attention.head_count", "attention.head_count_kv",
+            )
+            for key, value in raw.items():
+                if isinstance(key, str) and key.startswith(prefix) and any(
+                    s in key for s in structural
+                ):
                     result[key] = value
         return result
     except (OSError, struct.error, ValueError):
@@ -173,6 +190,50 @@ def scan_models(roots: Iterable[str], extensions=None, max_depth: int = 6) -> Li
                     info["approx_params_b"] = round(params, 2)
             found.append(info)
     return sorted(found, key=lambda x: x["path"])
+
+
+def infer_llama_params(info: dict, reserved_ports=None) -> dict:
+    """Infer optimal llama.cpp runtime params for a discovered GGUF model.
+
+    Ported from the project's generic llama entry (plan_backend in
+    sh/gateway/discover_models.py) so LMR's auto-discovery creates
+    ready-to-use routes with MoE flags and a dedicated port per model.
+    Returns a dict merged into a gateway route:
+      {ctx, ngl, cpu_moe, moe_cache_mib, port, is_moe, model_id}
+    """
+    arch = info.get("general.architecture", "")
+    prefix = arch + "."
+    gib = info.get("size_bytes", 0) / (1024 ** 3)
+    experts = info.get(prefix + "expert_count") or 0
+    used = info.get(prefix + "expert_used_count") or 0
+    ctx_meta = info.get(prefix + "context_length") or 0
+    is_moe = bool(experts and used)
+    if is_moe:
+        moe_cache_mib = 6144 if gib >= 25 else (4096 if gib >= 10 else 2048)
+        ctx = 8192
+    else:
+        moe_cache_mib = 0
+        ctx = 4096 if gib > 8 else 8192
+    if ctx_meta:
+        try:
+            ctx = min(ctx, int(ctx_meta))
+        except (TypeError, ValueError):
+            pass
+    ports = set(reserved_ports or ())
+    port = 51001
+    while port in ports:
+        port += 1
+    base_name = re.sub(r"\.gguf$", "", info.get("name", "model"), flags=re.I)
+    slug = re.sub(r"[^a-z0-9]+", "-", base_name.lower()).strip("-")
+    return {
+        "ctx": ctx,
+        "ngl": 99,
+        "cpu_moe": 1 if is_moe else 0,
+        "moe_cache_mib": moe_cache_mib,
+        "port": port,
+        "is_moe": is_moe,
+        "model_id": slug,
+    }
 
 
 def format_size(num_bytes) -> str:

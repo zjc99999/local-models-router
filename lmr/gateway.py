@@ -10,6 +10,7 @@ Design:
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -23,9 +24,11 @@ from typing import Dict, Optional
 from . import adapters as adapters_mod
 from . import config as cfg
 from . import discovery
+from . import portability
 from . import environment
 from . import runtime as runtime_mod
 from . import stats as stats_mod
+from . import llama_router as llama_router_mod
 from .process import ProcessManager
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -34,6 +37,7 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 class Gateway:
     def __init__(self):
         self.config = cfg.load_config()
+        self._config_sig = self._config_signature()
         self.pm = ProcessManager(log_dir=str(cfg.logs_dir()))
         self.stats = stats_mod.StatsCollector()
         self._lock = threading.RLock()
@@ -52,13 +56,72 @@ class Gateway:
                 self.pm.adopt(persisted_rid, int(persisted_pid))
                 self._active = persisted_rid
         self._bench_state: dict = {"running": False, "progress": 0, "total": 0, "results": [], "error": ""}
+        # Two-layer llama router manager (rebuilt on config reload)
+        self._llama_router: Optional[llama_router_mod.LlamaRouterManager] = None
+        self._sync_llama_router()
+
+    def _sync_llama_router(self):
+        """Recreate the llama router manager from the current config section."""
+        section = self.config.get("llama_router") or {}
+        if section.get("enabled") and self._llama_router is None:
+            self._llama_router = llama_router_mod.LlamaRouterManager(section)
+        elif not section.get("enabled"):
+            self._llama_router = None
+        elif self._llama_router is not None:
+            old_port = self._llama_router.port
+            self._llama_router.settings = section
+            # Port change while running: restart the router on the new port so
+            # health/status/proxy all agree with config (user request m02866).
+            if old_port != self._llama_router.port and self._llama_router.is_running():
+                self.log(f"llama 路由端口变更 {old_port} → {self._llama_router.port}，重启路由")
+                self._llama_router.stop()
+                self._llama_router.start()
 
     # ---------- config helpers ----------
-    def reload_config(self):
-        self.config = cfg.load_config()
+    def _config_signature(self) -> tuple:
+        """Signature of the on-disk config: (mtime_ns, size).
+
+        Used to detect edits made by an external process / direct file edit
+        without requiring a manual reload call.
+        """
+        try:
+            st = cfg.config_path().stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (0, 0)
+
+    def reload_config(self, force: bool = False) -> dict:
+        """Reload config from disk if it changed.
+
+        Returns a short dict describing what happened, used by the API.
+        When ``force`` is True reload unconditionally (manual button).
+        """
+        with self._lock:
+            sig = self._config_signature()
+            if force or sig != getattr(self, "_config_sig", None):
+                old_routes = {r.get("id") for r in self.config.get("routes", [])}
+                self.config = cfg.load_config()
+                self._config_sig = sig
+                self._sync_llama_router()
+                new_routes = {r.get("id") for r in self.config.get("routes", [])}
+                added = new_routes - old_routes
+                if added:
+                    self.log(f"配置热重载：新增 {len(added)} 条路由")
+                return {"status": "ok", "reloaded": True, "routes": len(self.config.get("routes", []))}
+            return {"status": "ok", "reloaded": False, "routes": len(self.config.get("routes", []))}
+
+    def maybe_reload_config(self):
+        """Auto-reload when config.json changed on disk (poll called per request)."""
+        sig = self._config_signature()
+        if sig != getattr(self, "_config_sig", None):
+            self.reload_config(force=True)
 
     def save(self):
         cfg.save_config(self.config)
+        self._sync_llama_router()
+        # Our own write updates mtime; refresh signature so the next poll
+        # doesn't treat it as an external edit.
+        self._config_sig = self._config_signature()
 
     def route_by_name(self, name: str) -> Optional[dict]:
         name = (name or "").strip().lower()
@@ -72,6 +135,100 @@ class Gateway:
 
     def route_by_id(self, rid: str) -> Optional[dict]:
         return next((r for r in self.config.get("routes", []) if r.get("id") == rid), None)
+
+    # ---------- auto-discover ----------
+    def auto_discover_models(self) -> int:
+        """Scan configured model roots and add newly found models as routes.
+
+        Guarded by ``settings.auto_discover``.  Only files that are not
+        already referenced by an existing route (by resolved path or file
+        name) are added, so mount-point moves don't create duplicates.
+        Returns the number of routes added.
+        """
+        settings = self.config.get("settings", {})
+        if not settings.get("auto_discover", False):
+            return 0
+        # Two-layer llama router supersedes per-model auto-* routes: the single
+        # 8005 router handles all GGUFs with on-demand backend ports. Skip
+        # generating flat routes when it is active to avoid duplicate engines.
+        if (self.config.get("llama_router") or {}).get("enabled"):
+            return 0
+        roots = settings.get("model_roots") or portability.DEFAULT_MODEL_ROOTS
+        models = discovery.scan_models(roots)
+        existing_paths = {
+            str(Path(r.get("model_path", "")).resolve())
+            for r in self.config.get("routes", [])
+            if r.get("model_path")
+        }
+        existing_names = {
+            Path(r.get("model_path", "")).name
+            for r in self.config.get("routes", [])
+            if r.get("model_path")
+        }
+        used_ports = {int(r.get("port") or 0) for r in self.config.get("routes", [])}
+        # CUDA runtime path is Unix-only; Windows llama.cpp builds bundle the
+        # DLLs next to the executable, so skip injecting LD_LIBRARY_PATH there.
+        cuda_lib = ""
+        if os.name != "nt":
+            cuda_lib = os.path.expanduser(
+                str(settings.get("llama_cuda_lib") or "~/app/llama/cuda/lib")
+            )
+        added = 0
+        for m in models:
+            low = m["name"].lower()
+            # Skip projection heads, image models, split shards and non-GGUF
+            # sidecars (safetensors/bin) — only full LLM GGUFs belong here.
+            if low.startswith("mmproj") or "/image/" in m["path"].lower():
+                continue
+            if not low.endswith(".gguf"):
+                continue
+            if re.search(r"-\d{5}-of-\d{5}\.gguf$", low):
+                continue
+            if m.get("size_bytes", 0) < 500 * 1024 * 1024:
+                continue
+            if m["path"] in existing_paths or m["name"] in existing_names:
+                continue
+            params = discovery.infer_llama_params(m, used_ports)
+            port = params["port"]
+            while port in used_ports:
+                port += 1
+            used_ports.add(port)
+            flags = []
+            if params["cpu_moe"]:
+                flags.append("--cpu-moe")
+                flags.append(f"--moe-cache-mib {params['moe_cache_mib']}")
+            name = m["name"].rsplit(".", 1)[0]
+            route = {
+                "id": f"auto-{params['model_id']}",
+                "name": name,
+                "aliases": [],
+                "engine": "llama.cpp",
+                "model_path": m["path"],
+                "port": port,
+                "ctx": params["ctx"],
+                "ngl": params["ngl"],
+                "native_webui": f"http://{self.config['gateway'].get('host', '127.0.0.1')}:{port}",
+            }
+            if flags:
+                route["extra_vars"] = {"moe_flags": " ".join(flags)}
+            if os.path.isdir(cuda_lib):
+                route["env"] = {
+                    "LD_LIBRARY_PATH": cuda_lib + (
+                        os.pathsep + os.environ["LD_LIBRARY_PATH"]
+                        if os.environ.get("LD_LIBRARY_PATH") else ""
+                    )
+                }
+            tag = "MoE" if params["is_moe"] else "dense"
+            self.log(
+                f"自动发现: {name} [{tag}] ctx={params['ctx']} "
+                f"moe_flags={' '.join(flags) or '-'} port={port}"
+            )
+            self.config.setdefault("routes", []).append(route)
+            added += 1
+        if added:
+            self.save()
+            self.log(f"启动自动发现：新增 {added} 条路由")
+        return added
 
     # ---------- health ----------
     @staticmethod
@@ -102,17 +259,43 @@ class Gateway:
             "pid": self.pm.pid(rid),
         }
 
+    # ---------- global single-engine guard ----------
+    def _free_engines(self, keep: str = "") -> None:
+        """Stop every inference engine except ``keep`` (global single-engine).
+
+        ``keep`` may be ``"llama"`` (keep the llama router) or a seppia/strata
+        route id; ``""`` stops both families. Caller must hold ``self._lock``.
+        """
+        stopped = False
+        if keep != "llama":
+            lr = self._llama_router
+            if lr and lr.is_running():
+                self.log("全局单引擎：停止 llama 路由（含其加载的模型）")
+                lr.stop()
+                stopped = True
+        if self._active and self._active != keep:
+            self.log(f"全局单引擎：停止路由 {self._active}")
+            self.pm.stop(self._active)
+            self._active = None
+            cfg.save_state({"active": None, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+            stopped = True
+        if stopped:
+            settings = self.config.get("settings", {})
+            if settings.get("gpu_wait_enabled", True):
+                threshold = int(settings.get("gpu_wait_threshold_mib", 2500))
+                self.log(f"等待显存释放（阈值 {threshold} MiB）…")
+                portability.wait_gpu_free(
+                    threshold_mib=threshold, timeout=90.0, interval=1.0, log=self.log,
+                )
+
     # ---------- engine lifecycle ----------
     def stop_active(self) -> dict:
         with self._lock:
-            if self._active:
-                self.pm.stop(self._active)
-                self._active = None
-                cfg.save_state({"active": None, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
-                return {"status": "ok", "stopped": True}
-            # Also clear any stale state file.
+            had = bool(self._active) or bool(self._llama_router and self._llama_router.is_running())
+            # 全局停止：同时停掉 llama 路由与 seppia/strata 路由。
+            self._free_engines(keep="")
             cfg.save_state({"active": None, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
-            return {"status": "ok", "stopped": False}
+            return {"status": "ok", "stopped": had}
 
     def ensure_route(self, route: dict) -> int:
         """Ensure `route`'s engine is running; return its port."""
@@ -131,9 +314,9 @@ class Gateway:
             # Re-check inside lock (another thread may have switched).
             if self._active == rid and self.pm.is_running(rid) and self.health_ok(port, health_path):
                 return port
-            if self._active:
-                self.pm.stop(self._active)
-                self._active = None
+            # --- 全局单引擎：停掉 llama 路由与其它 seppia/strata 路由 ---
+            # _free_engines also waits for VRAM when it stops anything.
+            self._free_engines(keep=rid)
 
             if not adapter:
                 raise RuntimeError(f"unknown engine '{route.get('engine')}' for route '{route.get('name')}'")
@@ -146,9 +329,18 @@ class Gateway:
             if not exe:
                 raise RuntimeError(f"engine '{adapter.name}' executable not found; set its path in engine settings")
 
+            # --- ③ resolve model_path against candidate mount roots ---
+            settings = self.config.get("settings", {})
+            raw_model = route.get("model_path", "")
+            model_path = portability.resolve_model_path(
+                raw_model, roots=settings.get("model_roots") or None
+            )
+            if model_path != raw_model:
+                self.log(f"模型路径已重定位：{raw_model} -> {model_path}")
+
             ctx = {
                 "exe": exe,
-                "model": route.get("model_path", ""),
+                "model": model_path,
                 "port": port,
                 "host": self.config["gateway"].get("host", "127.0.0.1"),
                 "ctx": route.get("ctx", 8192),
@@ -203,15 +395,39 @@ class Gateway:
             handler.send_json(400, {"error": "invalid json"})
             return
         route = self.route_by_name(body.get("model", ""))
-        if route is None:
+        # Two-layer llama router: a model discovered by the router is not in
+        # config.routes.  Load it (unloading any current model first) and proxy
+        # straight to the 5-digit backend port llama assigned.
+        using_llama_router = False
+        if route is None and self._llama_router and self._llama_router.is_running():
+            model_name = body.get("model", "")
+            known = {m["id"] for m in self._llama_router.list_models()}
+            if model_name in known:
+                # 全局单引擎：加载 llama 模型前先停掉 seppia/strata 路由。
+                with self._lock:
+                    self._free_engines(keep="llama")
+                res = self._llama_router.load_model(model_name, prompt="hi", max_tokens=1)
+                if not res.get("ok"):
+                    handler.send_json(502, {"error": res.get("error", "llama load failed")})
+                    return
+                port = res.get("backend_port")
+                if not port:
+                    handler.send_json(502, {"error": "llama router did not allocate a backend port"})
+                    return
+                using_llama_router = True
+                self.log(f"llama 路由按需加载 {model_name} → :{port}")
+                engine = "llama.cpp"
+        if route is None and not using_llama_router:
             default = self.config["settings"].get("default_model", "")
             route = self.route_by_name(default) if default else None
-        if route is None:
+        if route is None and not using_llama_router:
             handler.send_json(404, {"error": f"no route for model '{body.get('model')}'"})
             return
-        engine = route.get("engine", "")
+        if not using_llama_router:
+            engine = route.get("engine", "")
         try:
-            port = self.ensure_route(route)
+            if not using_llama_router:
+                port = self.ensure_route(route)
         except Exception as exc:
             error = True
             self.log(f"路由失败: {exc}")
@@ -405,6 +621,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         g = self.gateway
+        g.maybe_reload_config()
         if path in ("/health", "/v1/health"):
             info = g.active_info()
             cfg_web = g.config["gateway"]
@@ -418,9 +635,23 @@ class Handler(BaseHTTPRequestHandler):
                     native = adapter.api_base_override
                 else:
                     native = f"http://{host}:{info['port']}"
+            # "degraded" here means only "no engine loaded yet", NOT that the
+            # gateway itself is down.  auto_tune_df2.py relies on HTTP 503 as
+            # this signal, so keep the status code; add explicit fields so the
+            # UI can say "网关就绪 / 未加载引擎" instead of the misleading
+            # "后端未运行".  The llama router is an independent second layer.
+            lr_info = None
+            if g._llama_router and g._llama_router.is_running():
+                lr_info = {"running": True, "base_url": g._llama_router.base_url,
+                           "port": g._llama_router.port,
+                           "loaded": [m["id"] for m in g._llama_router.list_models()
+                                      if m.get("loaded")]}
             self.send_json(200 if running else 503, {
                 "status": "ok" if running else "degraded",
                 "gateway": f"http://{host}:{port}",
+                "gateway_ready": True,
+                "engine_loaded": running,
+                "llama_router": lr_info,
                 "active": info["active"],
                 "active_model": info.get("model_name"),
                 "port": info.get("port"),
@@ -430,12 +661,38 @@ class Handler(BaseHTTPRequestHandler):
             })
         elif path in ("/v1/models", "/models"):
             data = []
+            seen_ids = set()
             for r in g.config.get("routes", []):
+                rid = r.get("name")
+                if rid:
+                    seen_ids.add(rid)
                 data.append({
-                    "id": r.get("name"), "object": "model", "owned_by": "lmr",
+                    "id": rid, "object": "model", "owned_by": "lmr",
                     "engine": r.get("engine"), "port": r.get("port"),
                     "aliases": r.get("aliases", []),
+                    "native_webui": r.get("native_webui")
+                    or f"http://{g.config['gateway'].get('host', '127.0.0.1')}:{r['port']}"
+                    if r.get("port") else None,
                 })
+            # Aggregate the llama router's GGUF list so agents pointed at the
+            # single 8080 gateway can discover and use any llama model too.
+            # Without this, /v1/models only exposed the 3 static SePPia/Strata
+            # routes (user report m02866) even though chat proxying worked.
+            if g._llama_router and g._llama_router.is_running():
+                for m in g._llama_router.list_models():
+                    mid = m.get("id")
+                    if not mid or mid in seen_ids:
+                        continue
+                    seen_ids.add(mid)
+                    entry = {
+                        "id": mid, "object": "model", "owned_by": "llama-router",
+                        "engine": "llama.cpp", "port": g._llama_router.port,
+                        "backend_port": m.get("backend_port"),
+                        "aliases": [],
+                        "native_webui": g._llama_router.base_url + "/?model=" + urllib.parse.quote(mid),
+                        "multimodal": bool(m.get("multimodal")),
+                    }
+                    data.append(entry)
             self.send_json(200, {"object": "list", "data": data})
         elif path == "/api/environment":
             self.send_json(200, environment.get_environment())
@@ -448,8 +705,13 @@ class Handler(BaseHTTPRequestHandler):
             if roots:
                 roots = [p for value in roots for p in value.split(",") if p.strip()]
             if not roots:
-                roots = [str(Path.home())]
-            self.send_json(200, {"models": discovery.scan_models(roots)})
+                roots = g.config.get("settings", {}).get("model_roots") or portability.DEFAULT_MODEL_ROOTS
+            models = discovery.scan_models(roots)
+            used_ports = {int(r.get("port") or 0) for r in g.config.get("routes", [])}
+            for m in models:
+                m["llama_params"] = discovery.infer_llama_params(m, used_ports)
+                used_ports.add(m["llama_params"]["port"])
+            self.send_json(200, {"models": models})
         elif path == "/api/routes":
             self.send_json(200, {"routes": g.config.get("routes", []), "active": g.active_info()})
         elif path == "/api/stats":
@@ -481,6 +743,32 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"processes": g.pm.all_info(), "active": g._active})
         elif path == "/api/runtime":
             self.send_json(200, runtime_mod.snapshot(g.pm.all_info(), g._active, g.config.get("routes", [])))
+        elif path == "/api/llama/status":
+            lr = g._llama_router
+            if not lr:
+                self.send_json(200, {"enabled": False, "running": False,
+                                     "message": "llama_router 未启用"})
+                return
+            self.send_json(200, {
+                "enabled": True,
+                "running": lr.is_running(),
+                "port": lr.port,
+                "base_url": lr.base_url,
+                "models": lr.list_models() if lr.is_running() else [],
+                "preset_path": str(lr._preset_path()),
+                "models_max": lr.settings.get("models_max", 1),
+                "autoload": False,
+                "models_roots": lr._model_roots(),
+                "multimodal": lr._multimodal_map,
+            })
+        elif path == "/api/llama/preset":
+            lr = g._llama_router
+            if not lr:
+                self.send_json(400, {"error": "llama_router 未启用"})
+                return
+            pp = lr._preset_path()
+            content = pp.read_text(encoding="utf-8") if pp.is_file() else ""
+            self.send_json(200, {"path": str(pp), "content": content})
         else:
             self.send_json(404, {"error": "not found"})
 
@@ -496,6 +784,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         g = self.gateway
+        g.maybe_reload_config()
         # Engine proxy endpoints (OpenAI-compatible)
         if path in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses"):
             g.proxy(self, raw, parsed.path)
@@ -530,6 +819,12 @@ class Handler(BaseHTTPRequestHandler):
             g.config = body
             g.save()
             self.send_json(200, {"status": "ok"})
+        elif path == "/api/config/reload":
+            result = g.reload_config(force=True)
+            self.send_json(200, result)
+        elif path == "/api/models/auto-discover":
+            added = g.auto_discover_models()
+            self.send_json(200, {"status": "ok", "added": added, "routes": len(g.config.get("routes", []))})
         elif path == "/api/config/reset":
             g.config = cfg.reset_config()
             self.send_json(200, {"status": "ok", "config": g.config})
@@ -582,6 +877,91 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"status": "ok"})
         elif path == "/api/stop":
             self.send_json(200, g.stop_active())
+        elif path == "/api/llama/settings":
+            # Persist llama-router settings (port/host/models_roots/models_max/
+            # cuda_lib/executable/preset_overrides/extra_args) to config.json.
+            # Changing the port requires a router restart to take effect; the
+            # UI calls stop -> settings -> start when the port changes.
+            section = dict(g.config.get("llama_router") or {})
+            allowed = ("port", "host", "models_max", "models_roots",
+                       "preset_overrides", "extra_args", "cuda_lib", "executable")
+            for k in allowed:
+                if k in body:
+                    section[k] = body[k]
+            section["enabled"] = True
+            g.config["llama_router"] = section
+            g.save()
+            self.send_json(200, {"status": "ok", "llama_router": section})
+        elif path == "/api/llama/start":
+            lr = g._llama_router
+            # Persist any settings the UI passed so port/roots edits survive.
+            section = dict(g.config.get("llama_router") or {})
+            changed = False
+            for k in ("port", "host", "models_max", "models_roots",
+                      "preset_overrides", "extra_args", "cuda_lib", "executable"):
+                if k in body and section.get(k) != body[k]:
+                    section[k] = body[k]
+                    changed = True
+            section["enabled"] = True
+            if changed or not lr:
+                g.config["llama_router"] = section
+                g.save()
+                lr = g._llama_router
+            if not lr:
+                self.send_json(400, {"error": "llama_router 未启用"})
+                return
+            # 全局单引擎：启动 llama 前先停掉 seppia/strata 路由并等待显存。
+            with g._lock:
+                g._free_engines(keep="llama")
+            self.send_json(200, lr.start())
+        elif path == "/api/llama/stop":
+            lr = g._llama_router
+            if not lr:
+                self.send_json(400, {"error": "llama_router 未启用"})
+                return
+            self.send_json(200, lr.stop())
+        elif path == "/api/llama/preset":
+            lr = g._llama_router
+            if not lr:
+                self.send_json(400, {"error": "llama_router 未启用"})
+                return
+            section = dict(g.config.get("llama_router") or {})
+            if body.get("overrides"):
+                lr.settings["preset_overrides"] = body["overrides"]
+                section["preset_overrides"] = body["overrides"]
+            if body.get("models_roots"):
+                lr.settings["models_roots"] = body["models_roots"]
+                section["models_roots"] = body["models_roots"]
+            g.config["llama_router"] = section
+            g.save()
+            self.send_json(200, lr.generate_preset())
+        elif path == "/api/llama/load":
+            lr = g._llama_router
+            if not lr:
+                self.send_json(400, {"error": "llama_router 未启用"})
+                return
+            model_id = body.get("model", "")
+            if not model_id:
+                self.send_json(400, {"error": "缺少 model 参数"})
+                return
+            if body.get("unload"):
+                self.send_json(200, lr.unload_model(model_id))
+                return
+            # 全局单引擎：手动加载 llama 模型前停掉 seppia/strata 路由。
+            with g._lock:
+                g._free_engines(keep="llama")
+            self.send_json(200, lr.load_model(model_id, body.get("prompt", "hi"),
+                                              int(body.get("max_tokens") or 8)))
+        elif path == "/api/llama/unload":
+            lr = g._llama_router
+            if not lr:
+                self.send_json(400, {"error": "llama_router 未启用"})
+                return
+            model_id = body.get("model", "")
+            if not model_id:
+                self.send_json(400, {"error": "缺少 model 参数"})
+                return
+            self.send_json(200, lr.unload_model(model_id))
         elif path == "/api/process/kill":
             pid = int(body.get("pid") or 0)
             if pid <= 0:
@@ -602,11 +982,22 @@ class Handler(BaseHTTPRequestHandler):
                     g._active = None
                     cfg.save_state({"active": None, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
             else:
-                import signal
                 try:
-                    os.kill(pid, signal.SIGTERM)
-                    stopped = True
-                except (ProcessLookupError, PermissionError, OSError) as exc:
+                    if os.name == "nt":
+                        # Windows has no SIGTERM delivery to arbitrary PIDs;
+                        # taskkill /PID is the supported way. /T also stops
+                        # child processes so the whole engine is released.
+                        subprocess.run(
+                            ["taskkill", "/PID", str(pid), "/T", "/F"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=15, check=False,
+                        )
+                        stopped = True
+                    else:
+                        import signal
+                        os.kill(pid, signal.SIGTERM)
+                        stopped = True
+                except (ProcessLookupError, PermissionError, OSError, subprocess.SubprocessError) as exc:
                     stopped = False
                     g.log(f"停止 PID {pid} 失败: {exc}")
             g.log(f"已停止 PID {pid}（{'LMR 托管' if managed else '外部进程'}）")

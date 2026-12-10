@@ -11,8 +11,8 @@ if ! command -v "$PYTHON" >/dev/null 2>&1; then
   exit 1
 fi
 
-# lmr 包未提供 __main__.py；实际 CLI 入口在 lmr/cli.py:main()。
-# 用 -m lmr.cli 启动（cli.py 底部有 if __name__ == "__main__": main()）。
+# lmr 是项目内本地包（未 pip 安装）；脚本已先 cd 到项目根目录，
+# 用 -m lmr.cli 启动（也可 -m lmr，Windows 启动器用后者）。
 ARGS=(serve)
 HOST=""
 while [[ $# -gt 0 ]]; do

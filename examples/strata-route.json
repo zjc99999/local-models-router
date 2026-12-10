@@ -1,0 +1,20 @@
+{
+  "_comment": "配合 examples/strata-adapter.json 使用：Strata 路由通过 strata serve --profile 直接加载已准备好的 run config，绕开 launch 的下载器（它会强制要求原始 GGUF 分片）。port 必须避开网关的 8080（这里用 8004）。把下面的 <...> 占位符替换为本机实际路径。",
+  "id": "strata-qwen4-35b-tuned",
+  "name": "qwen4-35b-strata-tuned",
+  "engine": "strata",
+  "port": 8004,
+  "ctx": 32768,
+  "ngl": 99,
+  "aliases": ["qwen35-strata", "strata"],
+  "extra_vars": {
+    "profile": "<调优后的 run config 绝对路径，例如 ~/.local/share/strata/install/xxx-tuned.json>"
+  },
+  "env": {
+    "STRATA_DATA_DIR": "<strata 数据目录，例如 ~/.local/share/strata/data>",
+    "STRATA_INSTALL_DIR": "<strata 安装目录，例如 ~/.local/share/strata/install>",
+    "XDG_STATE_HOME": "<strata 状态目录，例如 ~/.local/state/strata>",
+    "XDG_CONFIG_HOME": "<strata 配置目录，例如 ~/.config/strata>",
+    "STRATA_RUNTIME_DIR": "<strata 运行时目录，例如 ~/.local/state/strata/runtime>"
+  }
+}

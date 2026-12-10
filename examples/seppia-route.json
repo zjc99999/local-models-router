@@ -6,7 +6,7 @@
   "port": 8003,
   "ctx": 32768,
   "ngl": 99,
-  "model_path": "/run/media/zhan/d/AIStore/ComfyModels/LLM/models/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf",
+  "model_path": "<GGUF 模型绝对路径，例如 C:/Models/Qwen4-35B/model.gguf 或 /models/Qwen4-35B/model.gguf>",
   "aliases": ["qwen35", "seppia-test"],
   "extra_vars": {
     "drafter": "dflash2"

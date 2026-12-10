@@ -1,0 +1,14 @@
+{
+  "_comment": "Strata 自定义引擎示例 —— 复制本对象到 config.json 的 engines 数组，然后用 examples/strata-route.json 注册路由。Strata 是小众定制引擎，故作为自定义适配器而非内置预设。注意：端口由 route.port 显式指定（默认 8080 与 LMR 网关冲突，务必设为 8004 等空闲端口）。",
+  "key": "strata",
+  "name": "Strata",
+  "executable": "strata",
+  "candidates": ["~/.local/bin/strata", "/usr/local/bin/strata"],
+  "version_args": ["--version"],
+  "start_template": "${exe} serve --profile ${profile} --port ${port} --host ${host}",
+  "health_path": "/health",
+  "models_path": "/v1/models",
+  "chat_path": "/v1/chat/completions",
+  "description": "Strata：支持 MTP/DFlash2 投机解码的推理服务（Niko1221/Strata）。通过 route.extra_vars 配置 family/size/drafting 等特有参数。",
+  "docs_url": "https://github.com/Niko1221/Strata"
+}

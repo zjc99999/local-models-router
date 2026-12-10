@@ -20,6 +20,7 @@
       <a href="#" data-page="engines"><span class="icon">⚙</span>引擎管理</a>
       <a href="#" data-page="models"><span class="icon">▤</span>模型库</a>
       <a href="#" data-page="routes"><span class="icon">⇄</span>路由配置</a>
+      <a href="#" data-page="llama"><span class="icon">⟊</span>Llama 路由</a>
       <a href="#" data-page="benchmark"><span class="icon">◈</span>基准测试</a>
       <a href="#" data-page="chat"><span class="icon">✦</span>对话</a>
       <a href="#" data-page="logs"><span class="icon">≡</span>日志</a>
@@ -27,7 +28,7 @@
     </nav>
     <div class="sidebar-foot">
       <div id="gwStatus"><span class="badge gray">连接中…</span></div>
-      <div style="margin-top:8px">版本 0.1.0 · 便携模式</div>
+      <div style="margin-top:8px">版本 1.1.0 · 便携模式</div>
     </div>
   </aside>
 
@@ -41,9 +42,16 @@
           <a class="btn primary" href="/chat" target="_blank">打开对话 ↗</a>
         </div>
       </div>
-      <div id="statusBanner" class="banner off"><div class="pulse"></div><div><b>后端未运行</b><div class="small muted" id="statusDetail">首次 API 请求会按模型自动拉起对应引擎</div></div></div>
+      <div id="statusBanner" class="banner off"><div class="pulse"></div><div><b>网关就绪 · 未加载引擎</b><div class="small muted" id="statusDetail">启动网关不会自动加载引擎；在「路由配置」或「Llama 路由」按需启动</div></div></div>
+      <div id="engineLinkBar" class="card" style="display:none;margin-bottom:16px;padding:10px 14px;align-items:center;gap:12px;flex-wrap:wrap">
+        <span class="small muted">当前引擎</span>
+        <b id="engineLinkName">—</b>
+        <span class="mono small" id="engineLinkUrl" style="word-break:break-all"></span>
+        <a id="engineLink" class="btn sm primary" href="#" target="_blank">打开引擎界面 ↗</a>
+        <span class="small muted">（Agent 仍用网关 <span class="kbd">/v1</span>；此链接为引擎原生界面）</span>
+      </div>
       <div class="grid cols-4" id="statTiles">
-        <div class="stat"><div class="label">运行状态</div><div class="value" id="stStatus">—</div><div class="sub" id="stEngine">—</div></div>
+        <div class="stat"><div class="label">引擎状态</div><div class="value" id="stStatus">—</div><div class="sub" id="stEngine">—</div></div>
         <div class="stat"><div class="label">活跃模型</div><div class="value" id="stModel" style="font-size:18px">—</div><div class="sub" id="stPort">—</div></div>
         <div class="stat"><div class="label">已配置路由</div><div class="value" id="stRoutes">0</div><div class="sub">个可调用模型</div></div>
         <div class="stat"><div class="label">累计请求</div><div class="value" id="stRequests">0</div><div class="sub" id="stTokens">0 tokens</div></div>
@@ -83,6 +91,13 @@ api_key  = lmrs-local（或你在设置里自定义的 token）</pre>
           <button class="btn danger" id="btnStopAll" onclick="stopAllEngines()">⏹ 停止全部</button>
         </div>
       </div>
+      <div id="rtEngineLinkBar" class="card" style="display:none;margin-bottom:16px;padding:10px 14px;align-items:center;gap:12px;flex-wrap:wrap">
+        <span class="small muted">当前引擎链接</span>
+        <b id="rtEngineLinkName">—</b>
+        <span class="mono small" id="rtEngineLinkUrl" style="word-break:break-all"></span>
+        <a id="rtEngineLink" class="btn sm primary" href="#" target="_blank">打开引擎界面 ↗</a>
+        <span class="small muted">（网关 <span class="kbd">/v1</span> 供 Agent 调用；此链接为引擎原生界面）</span>
+      </div>
       <div class="grid cols-4" id="runtimeTiles">
         <div class="stat"><div class="label">活跃引擎</div><div class="value" id="rtActive" style="font-size:18px">—</div><div class="sub" id="rtActivePort">—</div></div>
         <div class="stat"><div class="label">显存已用</div><div class="value" id="rtVram">—</div><div class="sub" id="rtVramFree">—</div></div>
@@ -112,9 +127,9 @@ api_key  = lmrs-local（或你在设置里自定义的 token）</pre>
 
     <!-- 模型库 -->
     <section class="page" id="page-models" hidden>
-      <div class="page-head"><div><h1>模型库</h1><p>扫描本机模型文件，读取 GGUF 元数据</p></div><div class="head-actions"><button class="btn primary" onclick="discoverModels()">↻ 扫描模型</button></div></div>
+      <div class="page-head"><div><h1>模型库</h1><p>扫描本机模型文件，读取 GGUF 元数据</p></div><div class="head-actions"><button class="btn" onclick="autoDiscoverModels()" title="按设置中的模型根目录扫描并把新模型补进路由">自动发现并补路由</button><button class="btn primary" onclick="discoverModels()">↻ 扫描模型</button></div></div>
       <div class="card">
-        <div class="form-row"><label>扫描目录（每行一个，留空扫描用户主目录）</label><textarea id="scanRoots" placeholder="/home/user/models&#10;D:\Models"></textarea></div>
+        <div class="form-row"><label>扫描目录（每行一个，留空则按「设置 → 模型根目录」扫描）</label><textarea id="scanRoots" placeholder="/home/user/models&#10;D:\Models"></textarea></div>
       </div>
       <div class="card"><div id="modelList"><div class="empty">点击「扫描模型」开始发现本机模型文件</div></div></div>
     </section>
@@ -123,6 +138,43 @@ api_key  = lmrs-local（或你在设置里自定义的 token）</pre>
     <section class="page" id="page-routes" hidden>
       <div class="page-head"><div><h1>路由配置</h1><p>把模型名映射到引擎 + 模型文件 + 端口</p></div><div class="head-actions"><button class="btn primary" onclick="openRouteModal()">+ 添加路由</button></div></div>
       <div class="card"><div id="routeList"><div class="empty">加载中…</div></div></div>
+    </section>
+
+    <!-- Llama 路由 -->
+    <section class="page" id="page-llama" hidden>
+      <div class="page-head"><div><h1>Llama 路由</h1><p>网关 8080 同时聚合 SePPia/Strata/llama 三类模型；llama 路由 8005 是 llama.cpp 原生多模型入口，按需分配 5 位后端端口。同时只加载 1 个模型，启动不加载任何引擎。WebUI 请用路由页 <code>?model=</code>（经路由转发；后端端口浏览器直连会被 llama 拒绝）</p></div>
+        <div class="head-actions">
+          <button class="btn" onclick="loadLlamaStatus()">↻ 刷新</button>
+          <button class="btn primary" id="llamaStartBtn" onclick="llamaStart()">▶ 启动路由</button>
+          <button class="btn danger" onclick="llamaStop()">■ 停止</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2><span class="dot"></span>运行状态与设置</h2>
+        <div id="llamaStatusBox" class="small muted">加载中…</div>
+        <div class="form-row" style="margin-top:12px">
+          <label>路由端口（默认 8005，与网关 8080 并列；修改后点「保存设置」，运行中会先停止路由，再点「启动路由」生效）</label>
+          <input id="llamaPort" type="number" value="8005">
+        </div>
+        <div class="form-row" style="margin-top:8px">
+          <label>模型根目录（每行一个；留空则复用「设置 → 模型搜索根目录」）</label>
+          <textarea id="llamaModelRoots" rows="3" placeholder="/path/to/models&#10;C:\Models"></textarea>
+        </div>
+        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn primary" onclick="llamaSaveSettings()">💾 保存设置</button>
+          <button class="btn" onclick="llamaRegeneratePreset()">重新生成预设</button>
+        </div>
+        <p class="muted small">配套多模态文件（mmproj-*.gguf）会关联到同目录的主模型，预设自动写入 <code>mmproj</code> 参数；mmproj 本身不作为独立模型列出。</p>
+      </div>
+      <div class="card">
+        <h2><span class="dot"></span>模型列表 <span class="badge gray" id="llamaModelCount">0</span></h2>
+        <p class="muted small">点击「加载」会先卸载当前模型再加载所选模型（同时只保留 1 个）。llama 分配 5 位后端端口；WebUI 请点「原生 WebUI」（经路由 ?model= 转发；后端端口浏览器直连会被 llama 拒绝）。带「多模态」标记的模型已自动关联 mmproj。</p>
+        <div id="llamaModels"><div class="empty">尚未启动路由</div></div>
+      </div>
+      <div class="card">
+        <h2><span class="dot"></span>生成的预设（只读）</h2>
+        <pre id="llamaPreset" class="small" style="max-height:220px;overflow:auto;background:#0d1117;padding:10px;border-radius:6px">—</pre>
+      </div>
     </section>
 
     <!-- 基准测试 -->
@@ -152,8 +204,17 @@ api_key  = lmrs-local（或你在设置里自定义的 token）</pre>
 
     <!-- 对话 -->
     <section class="page" id="page-chat" hidden>
-      <div class="page-head"><div><h1>对话</h1><p>通过网关与当前模型对话</p></div><div class="head-actions"><a class="btn" href="/chat" target="_blank">全屏对话页 ↗</a></div></div>
+      <div class="page-head"><div><h1>对话</h1><p>通过网关与当前模型对话 · base_url = http://127.0.0.1:8080/v1</p></div><div class="head-actions"><a class="btn" href="/chat" target="_blank">全屏对话页 ↗</a></div></div>
+      <div id="chatEngineBar" class="card" style="display:none;margin-bottom:16px;padding:10px 14px;align-items:center;gap:12px;flex-wrap:wrap">
+        <span class="badge green">● 当前引擎</span>
+        <b id="chatEngineName">—</b>
+        <span class="mono small" id="chatEngineUrl" style="word-break:break-all"></span>
+        <a id="chatEngineLink" class="btn sm primary" href="#" target="_blank">打开引擎界面 ↗</a>
+        <span class="small muted">对话调用始终走网关 /v1</span>
+      </div>
       <div class="card" style="max-width:820px">
+        <div class="form-row"><label>对话模型</label><select id="chatModel" style="flex:1"></select><button class="btn sm" onclick="loadChatState()" title="重新读取当前引擎与模型列表">↻ 刷新</button></div>
+        <div id="chatHint" class="small muted" style="margin:8px 0"></div>
         <div id="chatBox" style="height:420px;overflow-y:auto;padding:10px 4px"></div>
         <div style="display:flex;gap:8px;margin-top:10px"><input id="chatInput" placeholder="输入消息，回车发送…" onkeydown="if(event.key==='Enter')sendChat()"><button class="btn primary" onclick="sendChat()">发送</button></div>
       </div>
@@ -170,7 +231,7 @@ api_key  = lmrs-local（或你在设置里自定义的 token）</pre>
 
     <!-- 设置 -->
     <section class="page" id="page-settings" hidden>
-      <div class="page-head"><div><h1>设置</h1><p>网关、安全与默认参数</p></div><div class="head-actions"><button class="btn primary" onclick="saveSettings()">保存设置</button></div></div>
+      <div class="page-head"><div><h1>设置</h1><p>网关、安全与默认参数</p></div><div class="head-actions"><button class="btn" onclick="reloadConfig()" title="从磁盘重新加载 config.json">↻ 重载配置</button><button class="btn primary" onclick="saveSettings()">保存设置</button></div></div>
       <div class="grid cols-2">
         <div class="card">
           <h2><span class="dot"></span>网关</h2>
@@ -186,6 +247,11 @@ api_key  = lmrs-local（或你在设置里自定义的 token）</pre>
           <div class="form-row"><label>访问令牌（留空不鉴权）</label><input id="setToken" type="password" placeholder="Bearer token"></div>
           <div class="form-row checkbox"><input id="setLan" type="checkbox"><label for="setLan" style="margin:0">允许局域网访问（监听 0.0.0.0，建议配合 token）</label></div>
           <div class="form-row checkbox"><input id="setBrowser" type="checkbox" checked><label for="setBrowser" style="margin:0">启动时自动打开浏览器</label></div>
+          <div class="form-row checkbox"><input id="setAutoDiscover" type="checkbox"><label for="setAutoDiscover" style="margin:0">启动时自动发现新模型并补进路由</label></div>
+          <div class="form-row checkbox"><input id="setGpuWait" type="checkbox" checked><label for="setGpuWait" style="margin:0">切换引擎前等待显存释放</label></div>
+          <div class="form-row"><label>显存空闲阈值（MiB，显存占用低于此值视为空闲）</label><input id="setGpuThreshold" type="number" value="2500"></div>
+          <div class="form-row"><label>模型搜索根目录（每行一个，留空用内置候选挂载点）</label><textarea id="setModelRoots" placeholder="Linux: /mnt/d&#10;macOS: /Volumes/SSD/Models&#10;Windows: C:\Models"></textarea></div>
+          <div class="form-row"><label>llama.cpp CUDA 库目录（仅 Linux/macOS 的 LD_LIBRARY_PATH；Windows 留空即可）</label><input id="setCudaLib" placeholder="Linux: ~/app/llama/cuda/lib"></div>
           <div class="head-actions" style="margin-top:16px">
             <button class="btn" onclick="exportConfig()">导出配置</button>
             <button class="btn" onclick="document.getElementById('importFile').click()">导入配置</button>

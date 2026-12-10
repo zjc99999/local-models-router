@@ -26,8 +26,11 @@ select#modelSel { width: 220px; }
     <a href="/" class="btn sm ghost">← 控制台</a>
     <h1>◈ 对话</h1>
     <select id="modelSel" title="选择模型"></select>
+    <a id="engineLink" href="/" class="btn sm" style="display:none" target="_blank">引擎界面 ↗</a>
+    <span id="engineTag" class="badge gray">未加载引擎</span>
     <span id="status" class="badge gray" style="margin-left:auto">就绪</span>
   </div>
+  <div id="chatHint" class="small muted" style="padding:0 2px 8px;border-bottom:1px solid var(--border)">通过网关 http://127.0.0.1:8080/v1 与当前模型对话 · 同时仅运行 1 个引擎</div>
   <div class="messages" id="messages">
     <div class="msg assistant"><span class="who">LMR</span>你好！选择模型后开始对话。首次调用会自动启动对应引擎。</div>
   </div>
@@ -39,11 +42,42 @@ select#modelSel { width: 220px; }
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let ACTIVE_MODEL = null;
 async function loadModels() {
+  // Read current engine state (/health is 503 when idle; still parse body).
+  let health = null;
+  try { health = await fetch('/health').then(x => x.json()); } catch (e) {}
+  const ok = health && health.status === 'ok';
+  const lr = health && health.llama_router;
+  ACTIVE_MODEL = (health && health.active_model) || null;
+  const tag = $('engineTag'), link = $('engineLink');
+  if (ok && (health.engine || health.active_model)) {
+    tag.className = 'badge green';
+    tag.textContent = `${health.engine || ''}${health.active_model ? ' · ' + health.active_model : ''}`;
+    if (health.native_webui) { link.href = health.native_webui; link.style.display = ''; }
+    else link.style.display = 'none';
+    $('chatHint').textContent = `当前引擎 ${esc(health.engine || '')} · 已加载模型 ${esc(health.active_model || '')} · 对话走网关 /v1；选择其它模型将按需切换引擎。`;
+  } else if (lr && lr.running) {
+    tag.className = 'badge blue';
+    tag.textContent = 'llama.cpp 路由待命';
+    link.href = lr.base_url; link.style.display = '';
+    $('chatHint').textContent = `Llama 路由运行中（${esc(lr.base_url)}），已加载 ${lr.loaded.length} 个模型；选择模型按需加载并卸载当前模型。`;
+  } else {
+    tag.className = 'badge gray';
+    tag.textContent = '未加载引擎';
+    link.style.display = 'none';
+    $('chatHint').textContent = '通过网关 http://127.0.0.1:8080/v1 与当前模型对话 · 同时仅运行 1 个引擎，选择模型后首次调用自动启动。';
+  }
   try {
     const r = await fetch('/v1/models').then(x => x.json());
     const sel = $('modelSel');
-    sel.innerHTML = (r.data || []).map(m => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('');
+    const current = sel.value;
+    const models = (r.data || []).map(m => m.id).filter(Boolean);
+    sel.innerHTML = models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+    // Preselect the actively loaded model to stay consistent with the engine bar.
+    const pref = ACTIVE_MODEL && models.includes(ACTIVE_MODEL)
+      ? ACTIVE_MODEL : (current && models.includes(current) ? current : models[0]);
+    if (pref) sel.value = pref;
     window.MODELS = r.data || [];
   } catch (e) {}
 }
@@ -64,9 +98,11 @@ async function send() {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || JSON.stringify(data));
-    const reply = data.choices?.[0]?.message?.content || JSON.stringify(data);
+    const msg = data.choices?.[0]?.message || {};
+    const reply = msg.content || msg.reasoning_content || JSON.stringify(data);
     wait.innerHTML = `<span class="who">助手</span>${esc(reply)}`;
     $('status').className = 'badge green'; $('status').textContent = '就绪';
+    loadModels();  // model/engine may have switched; resync the state bar
   } catch (e) {
     wait.innerHTML = `<span class="who">助手</span><span style="color:var(--red)">错误: ${esc(e.message)}</span>`;
     $('status').className = 'badge red'; $('status').textContent = '出错';

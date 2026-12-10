@@ -54,11 +54,27 @@ DEFAULT_CONFIG = {
     "engines": [],
     "models": [],
     "routes": [],
+    # --- llama.cpp router: parallel gateway alongside 8080 (8080 总入口 / 8005 llama 原生入口) ---
+    "llama_router": {
+        "enabled": False,
+        "port": 8005,                # llama router entry port (parallel to 8080)
+        "host": "127.0.0.1",
+        "models_max": 1,             # max simultaneously loaded models (1 = only one, evict on switch)
+        "models_roots": [],          # model dirs scanned into preset; empty => settings.model_roots
+        "preset_overrides": {},      # model-id -> {ctx-size, n-gpu-layers, cpu-moe, moe-cache-mib, ...}
+        "extra_args": {},            # extra router-level llama-server args (e.g. {"models-memory-margin": "2048"})
+    },
     "settings": {
         "auto_start": False,
         "default_model": "",
         "log_level": "info",
         "browser_open": True,
+        # --- portability helpers (transplanted from legacy seppia-router) ---
+        "auto_discover": False,          # scan model_roots on startup and add new models as routes
+        "model_roots": [],               # candidate mount roots; empty => portability.DEFAULT_MODEL_ROOTS
+        "gpu_wait_enabled": True,        # wait for VRAM to free before switching engines
+        "gpu_wait_threshold_mib": 2500,  # considered "free" when used VRAM <= this
+        "llama_cuda_lib": "",            # Unix-only LD_LIBRARY_PATH hint; "" => default ~/app/llama/cuda/lib
     },
 }
 
@@ -111,14 +127,14 @@ def save_config(config: dict) -> None:
         raise
 
 
-def export_config(destination: str | os.PathLike) -> None:
+def export_config(destination: "str | os.PathLike") -> None:
     """Export current config to a user-chosen file."""
     with open(destination, "w", encoding="utf-8") as fh:
         json.dump(load_config(), fh, ensure_ascii=False, indent=2)
         fh.write("\n")
 
 
-def import_config(source: str | os.PathLike) -> dict:
+def import_config(source: "str | os.PathLike") -> dict:
     """Import config from a file, validate minimally, and persist it."""
     with open(source, "r", encoding="utf-8") as fh:
         data = json.load(fh)
