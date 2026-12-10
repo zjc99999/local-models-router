@@ -222,6 +222,43 @@ BUILTIN_ADAPTERS: Dict[str, EngineAdapter] = {
         description="LM Studio CLI (lms) local server.",
         docs_url="https://lmstudio.ai",
     ),
+    "seppia": EngineAdapter(
+        key="seppia",
+        name="seppia",
+        executable="seppia",
+        candidates=["~/.local/bin/seppia", "/usr/local/bin/seppia"],
+        version_args=["--version"],
+        start_template=(
+            '"${exe}" serve "${model}" --drafter ${drafter} --quant kv=seal2 '
+            "--embed-host --vram-budget auto --ctx ${ctx} --port ${port} "
+            "--host ${host} --no-vision"
+        ),
+        health_path="/v1/models",
+        models_path="/v1/models",
+        chat_path="/v1/chat/completions",
+        description=(
+            "seppia: inference server with DFlash2/Native MTP speculative decoding. "
+            "Engine-specific flags (drafter, etc.) come from route.extra_vars."
+        ),
+        docs_url="https://github.com/DFlame-sep/seppia",
+    ),
+    "strata": EngineAdapter(
+        key="strata",
+        name="Strata",
+        executable="strata",
+        candidates=["~/.local/bin/strata", "/usr/local/bin/strata"],
+        version_args=["--version"],
+        start_template='"${exe}" serve --profile "${profile}" --port ${port} --host ${host}',
+        health_path="/health",
+        models_path="/v1/models",
+        chat_path="/v1/chat/completions",
+        description=(
+            "Strata: MTP/DFlash2 speculative decoding server (Niko1221/Strata). "
+            "Loads a prepared run config via route.extra_vars.profile. "
+            "The default port 8080 conflicts with the LMR gateway — set route.port explicitly."
+        ),
+        docs_url="https://github.com/Niko1221/Strata",
+    ),
 }
 
 

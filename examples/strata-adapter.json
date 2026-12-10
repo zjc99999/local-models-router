@@ -1,5 +1,5 @@
 {
-  "_comment": "Strata 自定义引擎示例 —— 复制本对象到 config.json 的 engines 数组，然后用 examples/strata-route.json 注册路由。Strata 是小众定制引擎，故作为自定义适配器而非内置预设。注意：端口由 route.port 显式指定（默认 8080 与 LMR 网关冲突，务必设为 8004 等空闲端口）。",
+  "_comment": "Strata 自定义适配器格式参考 —— Strata 自 v1.1.1 起已是内置预设引擎，无需导入本文件即可直接使用；本文件仅演示自定义适配器写法。注意：端口由 route.port 显式指定（默认 8080 与 LMR 网关冲突，务必设为 8004 等空闲端口）。",
   "key": "strata",
   "name": "Strata",
   "executable": "strata",

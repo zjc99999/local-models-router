@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory() as td:
     del os.environ["LMR_DATA_DIR"]
 
 print("== 适配器 ==")
-check("四个内置引擎", set(adapters.BUILTIN_ADAPTERS) == {"llama.cpp", "ollama", "vllm", "lmstudio"})
+check("六个内置引擎", set(adapters.BUILTIN_ADAPTERS) == {"llama.cpp", "ollama", "vllm", "lmstudio", "seppia", "strata"})
 llama = adapters.get_adapter("llama.cpp")
 cmd = llama.build_command({"exe": "/x/llama-server", "model": "m.gguf", "port": 1234,
                            "host": "127.0.0.1", "ctx": 4096, "ngl": 35})

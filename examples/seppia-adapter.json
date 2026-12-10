@@ -1,5 +1,5 @@
 {
-  "_comment": "seppia 自定义引擎示例 —— 复制本对象到 config.json 的 engines 数组，然后用文档中的 route 示例注册模型路由。seppia 是小众定制引擎，故不作为内置预设，而作为自定义适配器演示。",
+  "_comment": "seppia 自定义适配器格式参考 —— seppia 自 v1.1.1 起已是内置预设引擎，无需导入本文件即可直接使用；本文件仅演示如何用自定义适配器接入同类新引擎。",
   "key": "seppia",
   "name": "seppia",
   "executable": "seppia",

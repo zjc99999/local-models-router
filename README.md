@@ -1,19 +1,20 @@
 # LMR · Local Models Router
 
-> **当前版本：v1.1.0**（跨平台正式版）。v1.0 对应仓库初始 main 快照（commit 3f2b41b），见 GitHub Releases。v1.1 在 v1.0 基础上新增 llama.cpp 并列网关、Strata/SePPia 自定义引擎、运行时面板、路径便携化、单引擎全局约束等能力，并完成 Windows/macOS 适配审查。
+> **当前版本：v1.1.1**。v1.0 对应仓库初始 main 快照（commit 3f2b41b），见 GitHub Releases。v1.1 在 v1.0 基础上新增 llama.cpp 并列网关、Strata/SePPia 引擎、运行时面板、路径便携化、单引擎全局约束等能力，并完成 Windows/macOS 适配审查；v1.1.1 将 seppia / Strata 提升为内置预设引擎。
 
 ## 版本说明
 
 - **v1.0**：首个正式版，对应仓库 commit `3f2b41b`。功能见 GitHub Release v1.0。
 - **v1.1**：Ubuntu 调试版的正式发布，含以下新增与修复：
   - **llama.cpp 并列网关**：8080 总管理入口 + 8005 llama 原生多模型入口；每模型由 llama 分配 5 位端口，切换时强制卸载旧模型（同时只加载一个），启动默认不加载任何模型。WebUI 通过 `8005/?model=<id>` 打开。详见「Llama 路由」节。
-  - **Strata / SePPia 自定义引擎适配器 + DFlash2/MTP 调优配置**：见 `examples/` 与「融合调优」节。
+  - **Strata / SePPia 引擎适配器 + DFlash2/MTP 调优配置**：见 `examples/` 与「融合调优」节。
+- **v1.1.1**：`seppia` 与 `strata` 由自定义适配器提升为**内置预设引擎**（开箱即用，无需导入示例适配器）；示例文件保留作为路由配置参考。
   - **运行时面板**：进程检测、显存统计、精确 PID 停止（Windows 改用 PowerShell CIM，不再依赖已移除的 `wmic`）。
   - **路径便携化**：模型根按平台自动候选、相对路径/旧挂载点重定位、切引擎前等待显存释放。
   - **跨平台适配**：Windows 启动器改用 `python -m lmr`（新增 `lmr/__main__.py`）；Windows 停止外部进程改用 `taskkill`；PEP604 注解改为兼容 Python 3.9+；CUDA 库路径仅 Unix 注入；内置模型根按平台派生。
   - **总览页 llama 已加载模型显示修复**：`/health` 503 时正确解析 body。
 
-一个给普通用户的**本地大模型多引擎路由网关**。用一张网页管理本机安装的各类推理引擎（llama.cpp / Ollama / vLLM / LM Studio 及自定义引擎），配置"模型 → 引擎"路由，统一暴露一个 OpenAI 兼容的 `http://127.0.0.1:8080/v1` 端点。任何支持 OpenAI API 的客户端（聊天应用、代码补全、Agent 工具）填这个地址就能用，切换模型/引擎不用改客户端。
+一个给普通用户的**本地大模型多引擎路由网关**。用一张网页管理本机安装的各类推理引擎（llama.cpp / Ollama / vLLM / LM Studio / seppia / Strata 及自定义引擎），配置"模型 → 引擎"路由，统一暴露一个 OpenAI 兼容的 `http://127.0.0.1:8080/v1` 端点。任何支持 OpenAI API 的客户端（聊天应用、代码补全、Agent 工具）填这个地址就能用，切换模型/引擎不用改客户端。
 
 - **纯 Python 3.9+ 标准库**，零 pip 依赖，不锁死 Python 小版本（已在 3.14 验证）。
 - **零前端构建**：Web 控制台是原生 HTML/CSS/JS，随网关一起提供。
@@ -21,7 +22,7 @@
 - **跨平台**：Linux / macOS / Windows；同一时刻只运行一个引擎，切换时按精确 PID 停止旧进程（不误杀其它进程）。
 - **引擎自带**：用户自行安装引擎，LMR 负责探测、启动和配置；任何暴露 OpenAI 兼容 API 的引擎都能用自定义模板接入。
 
-> 仓库里还有一个 `examples/` 目录，演示如何用**自定义适配器**接入小众引擎（seppia，含 DFlash2/MTP 投机解码参数；Strata，同样支持 MTP/DFlash2 投机解码）。
+> `examples/` 目录提供 seppia / Strata 的路由示例；这两个引擎自 v1.1.1 起均为内置预设，开箱即用。该目录同时演示自定义适配器的写法，便于接入其它小众引擎。
 
 ---
 
@@ -147,22 +148,26 @@ print(client.chat.completions.create(
 | `ollama` | Ollama | `ollama` | 启动 `ollama serve`，代理 `/api/chat` |
 | `vllm` | vLLM | `vllm` | 高吞吐 GPU 推理 |
 | `lmstudio` | LM Studio | `lms` | LM Studio CLI server |
+| `seppia` | seppia | `seppia` | DFlash2/Native MTP 投机解码；`--drafter` 等由 `route.extra_vars` 传入 |
+| `strata` | Strata | `strata` | MTP/DFlash2 投机解码；加载 `route.extra_vars.profile` 指向的 run config |
 
-引擎需要你自己安装；LMR 不负责下载引擎或模型。找不到可执行文件时，在"引擎管理"页填绝对路径。
+引擎需要你自己安装；LMR 不负责下载引擎或模型。找不到可执行文件时，在"引擎管理"页填绝对路径。Strata 默认端口 8080 与 LMR 网关冲突，路由必须显式设其它端口（示例用 8004）。
 
 ---
 
-## 5. 自定义引擎与 seppia / Strata 示例
+## 5. 自定义引擎与 seppia / Strata 路由示例
 
 任何暴露 OpenAI 兼容 API 的引擎，只要能"用一个命令带参数启动"，就能接入。步骤：
 
-1. 在 `data/config.json` 的 `engines` 数组加入一个适配器对象（字段见 `examples/seppia-adapter.json`、`examples/strata-adapter.json`）。关键字段：`key`（唯一标识）、`executable`、`start_template`（用 `${exe}` `${model}` `${port}` `${host}` `${ctx}` 等占位符）、`health_path`、`models_path`、`chat_path`。
+1. 在 `data/config.json` 的 `engines` 数组加入一个适配器对象。关键字段：`key`（唯一标识）、`executable`、`start_template`（用 `${exe}` `${model}` `${port}` `${host}` `${ctx}` 等占位符）、`health_path`、`models_path`、`chat_path`。
 2. 在 `routes` 数组加入使用该 `engine` key 的路由；引擎特有参数放进 `extra_vars`。
 3. 也可在 Web"引擎管理"页直接添加自定义引擎。
 
-`examples/seppia-adapter.json` + `examples/seppia-route.json` 是完整示例：演示把 seppia 的 `--drafter dflash2`、`--quant kv=seal2`、`--vram-budget auto` 等特有参数通过 `${drafter}` 和 `extra_vars` 接入。
+`seppia` 与 `strata` 自 **v1.1.1** 起已是内置预设引擎，无需导入适配器即可直接使用；`examples/seppia-adapter.json`、`examples/strata-adapter.json` 仅作为自定义适配器格式的参考模板保留，`examples/seppia-route.json` + `examples/strata-route.json` 是可直接使用的路由示例。
 
-`examples/strata-adapter.json` + `examples/strata-route.json` 是 Strata 的示例：用 `strata serve --profile ${profile} --port ${port} --host ${host}` 直接加载一份**已准备好的 run config**（`strata launch` 的下载器会强制要求原始 GGUF 分片，D 盘模型没有分片 1，故改走 serve），健康检查走 `/health`。注意 Strata 默认端口 8080 与 LMR 网关冲突，路由必须显式设其它端口（示例用 8004）。适配器会把路由里残留的未定义 `${var}` 参数（如旧版的 `${size}`/`${drafting}`）连同其前置 flag 一起丢弃，保证命令合法。
+`examples/seppia-route.json`：演示把 seppia 的 `--drafter dflash2`、`--quant kv=seal2`、`--vram-budget auto` 等特有参数通过 `${drafter}` 和 `extra_vars` 接入。
+
+`examples/strata-route.json`：用 `strata serve --profile ${profile} --port ${port} --host ${host}` 直接加载一份**已准备好的 run config**（`strata launch` 的下载器会强制要求原始 GGUF 分片，D 盘模型没有分片 1，故改走 serve），健康检查走 `/health`。适配器会把路由里残留的未定义 `${var}` 参数（如旧版的 `${size}`/`${drafting}`）连同其前置 flag 一起丢弃，保证命令合法。
 
 ### 调优版 Strata run config（备份 + 复用）
 
