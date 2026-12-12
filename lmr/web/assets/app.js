@@ -127,14 +127,81 @@ async function refreshAll() {
     toast('连接网关失败: ' + e.message);
   }
 }
+let STARTUP_TIMER = null;
+function closeStartupModal() {
+  $('startupModal').classList.remove('show');
+  if (STARTUP_TIMER) { clearInterval(STARTUP_TIMER); STARTUP_TIMER = null; }
+}
+function showStartupModal(name) {
+  $('startupTitle').textContent = '正在启动 ' + name + '…';
+  $('startupPhase').textContent = '准备启动…';
+  $('startupBar').style.width = '2%';
+  $('startupMeta').textContent = '';
+  $('startupLog').textContent = '';
+  $('startupModal').classList.add('show');
+}
+function pollStartup(done) {
+  if (STARTUP_TIMER) clearInterval(STARTUP_TIMER);
+  let ticks = 0;
+  STARTUP_TIMER = setInterval(async () => {
+    try {
+      const s = await api('/api/startup');
+      $('startupPhase').textContent = s.label || s.phase || '启动中…';
+      $('startupBar').style.width = (s.progress || 0) + '%';
+      const time = s.timeout
+        ? `${s.elapsed || 0}s / 超时 ${s.timeout}s`
+        : `${s.elapsed || 0}s`;
+      $('startupMeta').textContent = `${s.model || ''} · ${s.phase || ''} · ${time}` +
+        (s.error ? ' · ' + s.error : '');
+      const lines = s.log_tail || [];
+      $('startupLog').textContent = lines.join('\n');
+      $('startupLog').scrollTop = $('startupLog').scrollHeight;
+      if (s.phase === 'error') {
+        clearInterval(STARTUP_TIMER); STARTUP_TIMER = null;
+        toast('启动失败: ' + (s.error || '未知错误'));
+        if (done) done(false, s);
+        return;
+      }
+      if (!s.running && s.phase === 'ready') {
+        clearInterval(STARTUP_TIMER); STARTUP_TIMER = null;
+        if (done) done(true, s);
+        return;
+      }
+      if (++ticks > 900) { clearInterval(STARTUP_TIMER); STARTUP_TIMER = null; }
+    } catch (e) { /* transient poll error; keep trying */ }
+  }, 700);
+}
 async function useRoute(name) {
-  try {
-    toast('正在启动 ' + name + '…');
-    const r = await post('/use', { model: name });
-    toast('已启动，端口 ' + r.port);
+  showStartupModal(name);
+  // Start polling immediately, then fire the (blocking) /use request. The
+  // gateway updates /api/startup from inside ensure_route, so the bar moves
+  // while the POST is still in flight.
+  pollStartup(async (ok, state) => {
+    if (ok) {
+      $('startupPhase').textContent = '引擎就绪 ✓';
+      toast('已启动 ' + name + ' · 端口 ' + (state && state.port || ''));
+      setTimeout(closeStartupModal, 900);
+    }
     refreshAll();
+  });
+  try {
+    const r = await post('/use', { model: name });
+    // If the POST returned before the modal noticed 'ready', finish here too.
+    if (STARTUP_TIMER) {
+      clearInterval(STARTUP_TIMER); STARTUP_TIMER = null;
+      $('startupPhase').textContent = '引擎就绪 ✓';
+      $('startupBar').style.width = '100%';
+      toast('已启动，端口 ' + r.port);
+      setTimeout(closeStartupModal, 900);
+      refreshAll();
+    }
     if (r.native_webui) window.open(r.native_webui, '_blank');
-  } catch (e) { toast('启动失败: ' + e.message); }
+  } catch (e) {
+    if (STARTUP_TIMER) { clearInterval(STARTUP_TIMER); STARTUP_TIMER = null; }
+    $('startupPhase').textContent = '启动失败';
+    $('startupMeta').textContent = e.message;
+    toast('启动失败: ' + e.message);
+  }
 }
 
 /* ---------- Environment ---------- */

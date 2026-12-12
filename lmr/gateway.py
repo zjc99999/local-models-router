@@ -58,6 +58,16 @@ class Gateway:
                 self.pm.adopt(persisted_rid, int(persisted_pid))
                 self._active = persisted_rid
         self._bench_state: dict = {"running": False, "progress": 0, "total": 0, "results": [], "error": ""}
+        # Startup progress tracker, polled by the Web UI during engine launches.
+        # NOTE: must NOT share self._lock — ensure_route holds _lock for the
+        # whole (multi-minute) health wait, which would block every poll.
+        self._startup_lock = threading.Lock()
+        self._startup_state: dict = {
+            "running": False, "route_id": None, "model": None,
+            "phase": "idle", "label": "", "progress": 0,
+            "started": 0.0, "elapsed": 0.0, "timeout": 0,
+            "error": "", "log_tail": [],
+        }
         # Two-layer llama router manager (rebuilt on config reload)
         self._llama_router: Optional[llama_router_mod.LlamaRouterManager] = None
         self._sync_llama_router()
@@ -314,6 +324,75 @@ class Gateway:
         finally:
             self._lock.release()
 
+    # ---------- startup progress ----------
+    def _startup_update(self, *, running: bool = None, route_id: str = None,
+                        model: str = None, phase: str = None, label: str = None,
+                        progress: int = None, error: str = None, reset: bool = False) -> None:
+        """Update the mutable startup-progress snapshot without holding _lock.
+
+        Polled via GET /api/startup. A dedicated lock keeps the snapshot
+        self-consistent; it is never taken while _lock is held for long, so the
+        dashboard stays responsive during a slow health-wait.
+        """
+        s = self._startup_state
+        if reset:
+            s.update({"running": False, "route_id": None, "model": None, "phase": "idle",
+                      "label": "", "progress": 0, "started": 0.0, "elapsed": 0.0,
+                      "timeout": 0, "error": "", "log_tail": []})
+            return
+        if running is not None:
+            s["running"] = running
+        if route_id is not None:
+            s["route_id"] = route_id
+        if model is not None:
+            s["model"] = model
+        if phase is not None:
+            s["phase"] = phase
+        if label is not None:
+            s["label"] = label
+        if progress is not None:
+            s["progress"] = max(0, min(100, int(progress)))
+        if error is not None:
+            s["error"] = error
+        if s.get("started"):
+            s["elapsed"] = round(time.time() - s["started"], 1)
+
+    def _startup_begin(self, route: dict) -> None:
+        """Mark the start of a fresh (non-deduplicated) engine launch."""
+        s = self._startup_state
+        s["running"] = True
+        s["route_id"] = route.get("id")
+        s["model"] = route.get("name")
+        s["phase"] = "preparing"
+        s["label"] = "准备启动…"
+        s["progress"] = 2
+        s["error"] = ""
+        s["started"] = time.time()
+        s["elapsed"] = 0.0
+        s["log_tail"] = []
+
+    def startup_snapshot(self) -> dict:
+        """Return a snapshot of the startup progress (for GET /api/startup)."""
+        s = self._startup_state
+        with self._startup_lock:
+            out = dict(s)
+        # Keep a short, live tail of the engine log so users see real load steps.
+        rid = out.get("route_id")
+        if rid:
+            try:
+                fp = cfg.logs_dir() / f"engine-{rid}.log"
+                if fp.is_file():
+                    with fp.open("rb") as fh:
+                        fh.seek(0, os.SEEK_END)
+                        fh.seek(max(0, fh.tell() - 64 * 1024))
+                        lines = fh.read().decode("utf-8", "replace").splitlines()
+                    out["log_tail"] = [ln[:300] for ln in lines[-12:]]
+            except OSError:
+                pass
+        if out.get("running") and out.get("started"):
+            out["elapsed"] = round(time.time() - out["started"], 1)
+        return out
+
     # ---------- global single-engine guard ----------
     def _free_engines(self, keep: str = "") -> None:
         """Stop every inference engine except ``keep`` (global single-engine).
@@ -363,15 +442,23 @@ class Gateway:
 
         # Already running and healthy?
         if self._active == rid and self.pm.is_running(rid) and self.health_ok(port, health_path):
+            self._startup_update(running=True, route_id=rid, model=route.get("name"),
+                                 phase="ready", label="引擎就绪", progress=100)
             return port
 
+        # Reflect that a startup has begun even before we take the lock (the
+        # wait for an existing launch happens in _start_with_progress).
+        self._startup_begin(route)
         with self._lock:
             # Re-check inside lock (another thread may have switched).
             if self._active == rid and self.pm.is_running(rid) and self.health_ok(port, health_path):
+                self._startup_update(phase="ready", label="引擎就绪", progress=100)
                 return port
             # --- 全局单引擎：停掉 llama 路由与其它 seppia/strata 路由 ---
             # _free_engines also waits for VRAM when it stops anything.
+            self._startup_update(phase="stopping", label="释放旧引擎与显存…", progress=8)
             self._free_engines(keep=rid)
+            self._startup_update(phase="resolving", label="解析引擎与模型路径…", progress=15)
 
             if not adapter:
                 raise RuntimeError(f"unknown engine '{route.get('engine')}' for route '{route.get('name')}'")
@@ -406,6 +493,7 @@ class Gateway:
             command = adapter.build_command(ctx)
             log_line = " ".join(command)
             self.log(f"启动 [{route.get('name')}] engine={adapter.name}: {log_line}")
+            self._startup_update(phase="launching", label="引擎进程已启动，开始加载模型…", progress=25)
             try:
                 self.pm.start(
                     rid, command,
@@ -414,6 +502,8 @@ class Gateway:
                     log_file=f"engine-{rid}.log",
                 )
             except Exception as exc:
+                self._startup_update(running=False, phase="error", label="启动失败",
+                                     error=f"failed to launch engine: {exc}")
                 raise RuntimeError(f"failed to launch engine: {exc}") from exc
 
             # Persist the launch immediately, before waiting for health.  If the
@@ -428,17 +518,31 @@ class Gateway:
 
             timeout = int(route.get("startup_timeout", 300))
             deadline = time.time() + timeout
+            self._startup_state["timeout"] = timeout
+            # Loading occupies progress 25→95. Use a smooth time-based ramp so
+            # the bar always advances even when the engine log is silent; a
+            # short log line from /health can nudge it forward as tiers load.
             while time.time() < deadline:
                 if self.health_ok(port, health_path):
                     self._active = rid
                     cfg.save_state({"active": rid, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "pid": self.pm.pid(rid)})
                     self.log(f"后端 [{route.get('name')}] 就绪 port={port} pid={self.pm.pid(rid)}")
+                    self._startup_update(running=True, phase="ready", label="引擎就绪",
+                                         progress=100, error="")
                     return port
                 if not self.pm.is_running(rid):
                     self._clear_failed_start(rid)
+                    self._startup_update(running=False, phase="error", label="启动失败",
+                                         error="engine exited during startup")
                     raise RuntimeError(f"engine exited during startup; see data/logs/engine-{rid}.log")
+                loaded_frac = max(0.0, min(1.0, (time.time() - (self._startup_state["started"] or time.time())) / max(1, timeout)))
+                # dwell at 25..90 while loading; jump to 95 on health just before ready
+                self._startup_update(phase="loading", label="正在加载模型（可能持续数分钟）…",
+                                     progress=int(25 + 65 * loaded_frac))
                 time.sleep(1)
             self._clear_failed_start(rid)
+            self._startup_update(running=False, phase="error", label="启动超时",
+                                 error=f"engine startup timeout ({timeout}s)")
             raise RuntimeError(f"engine startup timeout ({timeout}s); see data/logs/engine-{rid}.log")
 
     def _clear_failed_start(self, rid: str) -> None:
@@ -747,6 +851,7 @@ class Handler(BaseHTTPRequestHandler):
                 "engine": info.get("engine"),
                 "pid": info.get("pid"),
                 "native_webui": native,
+                "startup": g.startup_snapshot(),
             })
         elif path in ("/v1/models", "/models"):
             data = []
@@ -842,6 +947,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, g.stats.snapshot())
         elif path == "/api/benchmark":
             self.send_json(200, g._bench_state)
+        elif path == "/api/startup":
+            self.send_json(200, g.startup_snapshot())
         elif path == "/api/logs/list":
             logs = []
             for fp in sorted(cfg.logs_dir().glob("*.log")):

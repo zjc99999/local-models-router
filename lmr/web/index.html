@@ -365,6 +365,18 @@ api_key  = lmrs-local（或你在设置里自定义的 token）</pre>
   </div>
 </div>
 
+<!-- 引擎启动进度弹窗 -->
+<div class="modal-mask" id="startupModal">
+  <div class="modal" style="max-width:560px">
+    <h2 id="startupTitle">正在启动引擎…</h2>
+    <div class="startup-phase" id="startupPhase">准备启动…</div>
+    <div class="progress-track"><div class="progress-fill" id="startupBar"></div></div>
+    <div class="small muted" id="startupMeta" style="margin:8px 0 10px"></div>
+    <pre class="startup-log mono" id="startupLog"></pre>
+    <div class="modal-foot"><button class="btn" onclick="closeStartupModal()">后台运行</button></div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script src="/assets/app.js"></script>

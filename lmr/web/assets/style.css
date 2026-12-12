@@ -141,3 +141,9 @@ pre { background: #0d1117; border: 1px solid var(--border); border-radius: 8px; 
 .modal { background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px; padding: 24px; width: min(560px, 92vw); max-height: 88vh; overflow-y: auto; box-shadow: 0 20px 60px rgba(0,0,0,.5); }
 .modal h2 { font-size: 18px; margin-bottom: 16px; }
 .modal-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+
+/* Engine startup progress modal */
+.startup-phase { font-size: 14px; font-weight: 600; color: var(--accent); margin-bottom: 10px; }
+.progress-track { height: 10px; background: #0d1117; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.progress-fill { height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), #3fb950); transition: width .4s ease; }
+.startup-log { max-height: 170px; overflow-y: auto; white-space: pre-wrap; word-break: break-all; line-height: 1.5; margin: 0; }
