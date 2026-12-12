@@ -29,6 +29,8 @@ from . import environment
 from . import runtime as runtime_mod
 from . import stats as stats_mod
 from . import llama_router as llama_router_mod
+from . import symlinks as symlinks_mod
+from . import route_templates as route_templates_mod
 from .process import ProcessManager
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -111,10 +113,16 @@ class Gateway:
             return {"status": "ok", "reloaded": False, "routes": len(self.config.get("routes", []))}
 
     def maybe_reload_config(self):
-        """Auto-reload when config.json changed on disk (poll called per request)."""
+        """Auto-reload when config.json changed on disk (poll called per request).
+
+        Also reconciles the active engine with the process that is truly
+        running, so the dashboard/health never disagree with an engine that
+        survived an interrupted startup.
+        """
         sig = self._config_signature()
         if sig != getattr(self, "_config_sig", None):
             self.reload_config(force=True)
+        self.reconcile_active()
 
     def save(self):
         cfg.save_config(self.config)
@@ -234,7 +242,11 @@ class Gateway:
     @staticmethod
     def health_ok(port: int, path: str = "/health", timeout: float = 2.0) -> bool:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout) as resp:
+            # Bypass any ambient HTTP proxy for localhost health checks: Python's
+            # urllib does not honour CIDR entries in no_proxy (e.g. 127.0.0.0/8),
+            # so it would route 127.0.0.1 through the proxy and always fail.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://127.0.0.1:{port}{path}", timeout=timeout) as resp:
                 return resp.status == 200
         except Exception:
             return False
@@ -258,6 +270,49 @@ class Gateway:
             "model_path": route.get("model_path"),
             "pid": self.pm.pid(rid),
         }
+
+    def reconcile_active(self) -> None:
+        """Reconcile in-memory ``_active`` with the engine that is truly running.
+
+        ``_active`` can desync from reality when an engine is launched but the
+        startup/health-wait path is interrupted (thread exit, client closed the
+        request, gateway crash) before it records the active route. The managed
+        child process survives, yet ``/health`` and the dashboard report "no
+        engine loaded" because ``_active`` is still None. Called once per HTTP
+        request so the UI, health endpoint and proxy converge on real state.
+
+        Uses a non-blocking lock: during a long startup ``ensure_route`` holds
+        the lock for the whole health-wait, and we must not stall the dashboard
+        on it (the engine is being launched anyway, so no reconciliation is
+        needed at that moment).
+        """
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            # 1) Active route points at a dead/unknown process -> forget it.
+            if self._active:
+                if self.pm.pid(self._active) and self.pm.is_running(self._active):
+                    return  # consistent, nothing to do
+                self.log(f"对账：活跃路由 {self._active} 的进程已退出，清除状态")
+                self._active = None
+                cfg.save_state({"active": None, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+            # 2) No active route but a managed engine is alive -> adopt it.
+            for m in list(self.pm.all_info()):
+                if not m or not m.get("running"):
+                    continue
+                rid = m.get("name")
+                route = self.route_by_id(rid)
+                if not route:
+                    continue
+                self._active = rid
+                cfg.save_state({
+                    "active": rid, "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "pid": m.get("pid"),
+                })
+                self.log(f"对账：接管运行中的引擎 [{route.get('name')}] rid={rid} pid={m.get('pid')}")
+                break
+        finally:
+            self._lock.release()
 
     # ---------- global single-engine guard ----------
     def _free_engines(self, keep: str = "") -> None:
@@ -361,6 +416,16 @@ class Gateway:
             except Exception as exc:
                 raise RuntimeError(f"failed to launch engine: {exc}") from exc
 
+            # Persist the launch immediately, before waiting for health.  If the
+            # startup wait is interrupted, reconcile_active() can still adopt
+            # the surviving process on the next request instead of reporting
+            # "no engine loaded" while VRAM is in use.
+            self._active = rid
+            cfg.save_state({
+                "active": rid, "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "pid": self.pm.pid(rid),
+            })
+
             timeout = int(route.get("startup_timeout", 300))
             deadline = time.time() + timeout
             while time.time() < deadline:
@@ -370,9 +435,22 @@ class Gateway:
                     self.log(f"后端 [{route.get('name')}] 就绪 port={port} pid={self.pm.pid(rid)}")
                     return port
                 if not self.pm.is_running(rid):
+                    self._clear_failed_start(rid)
                     raise RuntimeError(f"engine exited during startup; see data/logs/engine-{rid}.log")
                 time.sleep(1)
+            self._clear_failed_start(rid)
             raise RuntimeError(f"engine startup timeout ({timeout}s); see data/logs/engine-{rid}.log")
+
+    def _clear_failed_start(self, rid: str) -> None:
+        """Roll back state for an engine that failed/died during startup."""
+        try:
+            self.pm.stop(rid)
+        except Exception:
+            pass
+        if self._active == rid:
+            self._active = None
+        cfg.save_state({"active": None, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+        self.log(f"后端 [{rid}] 启动失败，已清理状态")
 
     # ---------- logging ----------
     def log(self, message: str) -> None:
@@ -440,7 +518,8 @@ class Gateway:
             target, data=raw,
             headers={"Content-Type": "application/json"}, method="POST")
         try:
-            resp = urllib.request.urlopen(req, timeout=int(self.config["gateway"].get("request_timeout", 600)))
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            resp = opener.open(req, timeout=int(self.config["gateway"].get("request_timeout", 600)))
             handler.send_response(resp.status)
             for key, value in resp.headers.items():
                 if key.lower() not in ("transfer-encoding", "connection", "content-length"):
@@ -552,6 +631,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         pass  # Suppress default stderr access log; gateway.log handles it.
+
+    @staticmethod
+    def _profile_paths(g, engine_only: bool = False):
+        """Profile paths referenced by routes in the current config."""
+        return {
+            (r.get("extra_vars") or {}).get("profile")
+            for r in g.config.get("routes", [])
+            if (not engine_only or r.get("engine") == "strata")
+            and (r.get("extra_vars") or {}).get("profile")
+        }
 
     # ---------- response helpers ----------
     def send_json(self, code: int, obj) -> None:
@@ -714,6 +803,41 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"models": models})
         elif path == "/api/routes":
             self.send_json(200, {"routes": g.config.get("routes", []), "active": g.active_info()})
+        elif path == "/api/route-templates":
+            self.send_json(200, {"templates": route_templates_mod.list_templates()})
+        elif path == "/api/profiles":
+            # List the run-config JSON files referenced by routes, so the UI
+            # can show each profile path and offer to open/edit it.
+            profiles = []
+            seen = set()
+            for r in g.config.get("routes", []):
+                p = (r.get("extra_vars") or {}).get("profile")
+                if p and p not in seen and os.path.isfile(p):
+                    seen.add(p)
+                    try:
+                        content = Path(p).read_text(encoding="utf-8")
+                        json.loads(content)
+                        valid = True
+                    except Exception:
+                        valid = False
+                    profiles.append({"path": p, "name": os.path.basename(p), "valid": valid,
+                                     "route": r.get("name") or r.get("id")})
+            self.send_json(200, {"profiles": profiles})
+        elif path == "/api/profile":
+            # Read one profile JSON by exact path. Only files that are already
+            # referenced by a route may be read — no arbitrary filesystem access.
+            p = qs.get("path", [""])[0]
+            allowed = self._profile_paths(g)
+            if not p or p not in allowed or not os.path.isfile(p):
+                self.send_json(404, {"error": "profile not found or not referenced by a route"})
+                return
+            try:
+                content = Path(p).read_text(encoding="utf-8")
+                json.loads(content)
+            except Exception as exc:
+                self.send_json(400, {"error": f"profile is not valid JSON: {exc}"})
+                return
+            self.send_json(200, {"path": p, "content": content})
         elif path == "/api/stats":
             self.send_json(200, g.stats.snapshot())
         elif path == "/api/benchmark":
@@ -769,6 +893,10 @@ class Handler(BaseHTTPRequestHandler):
             pp = lr._preset_path()
             content = pp.read_text(encoding="utf-8") if pp.is_file() else ""
             self.send_json(200, {"path": str(pp), "content": content})
+        elif path == "/api/symlinks":
+            self.send_json(200, symlinks_mod.list_links(qs.get("root", [""])[0]))
+        elif path == "/api/symlinks/rules":
+            self.send_json(200, {"rules": symlinks_mod.load_rules()})
         else:
             self.send_json(404, {"error": "not found"})
 
@@ -815,7 +943,37 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(503, {"error": str(exc)})
             return
 
-        if path == "/api/config":
+        if path == "/api/profile":
+            p = body.get("path", "")
+            content = body.get("content", "")
+            # Only allow writing JSON files that are already referenced as a
+            # strata route profile — never an arbitrary path.
+            allowed = self._profile_paths(g, engine_only=True)
+            if p not in allowed or not p.lower().endswith(".json"):
+                self.send_json(400, {"error": "path is not a configured strata profile"})
+                return
+            try:
+                parsed = json.loads(content)
+                if not isinstance(parsed, dict):
+                    raise ValueError("profile must be a JSON object")
+            except Exception as exc:
+                self.send_json(400, {"error": f"profile is not valid JSON: {exc}"})
+                return
+            fp = Path(p)
+            if not fp.is_file():
+                self.send_json(404, {"error": "profile file not found"})
+                return
+            try:
+                # Atomic write: same pattern as config.save_config.
+                tmp = fp.with_suffix(fp.suffix + ".tmp")
+                tmp.write_text(json.dumps(parsed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp, fp)
+            except Exception as exc:
+                self.send_json(400, {"error": f"failed to write profile: {exc}"})
+                return
+            g.log(f"已更新 strata profile: {p}")
+            self.send_json(200, {"status": "ok", "path": p})
+        elif path == "/api/config":
             g.config = body
             g.save()
             self.send_json(200, {"status": "ok"})
@@ -868,6 +1026,20 @@ class Handler(BaseHTTPRequestHandler):
                 routes[idx] = route
             g.save()
             self.send_json(200, {"status": "ok", "route": route})
+        elif path == "/api/route-templates/import":
+            # Materialise a template as a brand-new profile + route. Does not
+            # overwrite anything; the returned route is opened in the edit
+            # modal so the user reviews it before clicking 保存.
+            key = body.get("key")
+            try:
+                result = route_templates_mod.import_template(key, g.config)
+            except ValueError as exc:
+                self.send_json(400, {"error": str(exc)})
+                return
+            except Exception as exc:  # profile/symlink IO errors
+                self.send_json(500, {"error": str(exc)})
+                return
+            self.send_json(200, {"status": "ok", **result})
         elif path == "/api/routes/delete":
             rid = body.get("id")
             if g._active == rid:
@@ -1015,6 +1187,30 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/stats/reset":
             g.stats.reset()
             self.send_json(200, {"status": "ok"})
+        elif path == "/api/symlinks/fix":
+            result = symlinks_mod.fix(body.get("root", ""), body.get("items", []))
+            if "error" not in result and result.get("fixed"):
+                g.log(f"修复软链接 {result['fixed']} 项")
+            self.send_json(200, result)
+        elif path == "/api/symlinks/fix-all":
+            result = symlinks_mod.fix_all(body.get("root", ""))
+            if "error" not in result and result.get("fixed"):
+                g.log(f"批量修复断链 {result['fixed']} 项")
+            self.send_json(200, result)
+        elif path == "/api/symlinks/create":
+            result = symlinks_mod.create(
+                body.get("root", ""), body.get("link_path", ""), body.get("target", ""),
+                force=bool(body.get("force")), allow_broken=bool(body.get("allow_broken")))
+            if result.get("ok"):
+                g.log(f"创建软链接 {result['path']} → {result['target']}")
+            self.send_json(200, result)
+        elif path == "/api/symlinks/delete":
+            result = symlinks_mod.delete(body.get("root", ""), body.get("rel", ""))
+            if result.get("ok"):
+                g.log(f"删除软链接 {result['path']}")
+            self.send_json(200, result)
+        elif path == "/api/symlinks/rules":
+            self.send_json(200, {"rules": symlinks_mod.save_rules(body.get("rules", []))})
         else:
             self.send_json(404, {"error": "not found"})
 

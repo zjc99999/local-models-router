@@ -21,6 +21,7 @@
       <a href="#" data-page="models"><span class="icon">▤</span>模型库</a>
       <a href="#" data-page="routes"><span class="icon">⇄</span>路由配置</a>
       <a href="#" data-page="llama"><span class="icon">⟊</span>Llama 路由</a>
+      <a href="#" data-page="symlinks"><span class="icon">⇢</span>软链接管理</a>
       <a href="#" data-page="benchmark"><span class="icon">◈</span>基准测试</a>
       <a href="#" data-page="chat"><span class="icon">✦</span>对话</a>
       <a href="#" data-page="logs"><span class="icon">≡</span>日志</a>
@@ -136,7 +137,8 @@ api_key  = lmrs-local（或你在设置里自定义的 token）</pre>
 
     <!-- 路由配置 -->
     <section class="page" id="page-routes" hidden>
-      <div class="page-head"><div><h1>路由配置</h1><p>把模型名映射到引擎 + 模型文件 + 端口</p></div><div class="head-actions"><button class="btn primary" onclick="openRouteModal()">+ 添加路由</button></div></div>
+      <div class="page-head"><div><h1>路由配置</h1><p>把模型名映射到引擎 + 模型文件 + 端口</p></div><div class="head-actions"><select id="routeTemplateSel" title="选择一个模板即可一键导入，再在弹窗里按需微调"><option value="">⏬ 从模板导入…</option></select><button class="btn primary" onclick="openRouteModal()">+ 添加路由</button></div></div>
+      <p class="muted small" style="margin:0 0 10px">⚠️ 以下模板均为 <b>Linux 专用</b>：模型路径基于 <code>/run/media/zhan/d</code> 挂载点（Strata 软连模板还依赖该目录结构）；Windows / macOS 需自行修改路径与方式。</p>
       <div class="card"><div id="routeList"><div class="empty">加载中…</div></div></div>
     </section>
 
@@ -174,6 +176,40 @@ api_key  = lmrs-local（或你在设置里自定义的 token）</pre>
       <div class="card">
         <h2><span class="dot"></span>生成的预设（只读）</h2>
         <pre id="llamaPreset" class="small" style="max-height:220px;overflow:auto;background:#0d1117;padding:10px;border-radius:6px">—</pre>
+      </div>
+    </section>
+
+    <!-- 软链接管理 -->
+    <section class="page" id="page-symlinks" hidden>
+      <div class="page-head"><div><h1>软链接管理</h1><p>创建、检查与修复模型镜像软链接（如 D 盘盘符/目录变更后批量重指向）</p></div><div class="head-actions"><button class="btn" onclick="loadSymlinks()" title="重新扫描">↻ 刷新</button><button class="btn primary" id="symFixAllBtn" onclick="symFixAll()">一键修复全部断链</button></div></div>
+      <div class="card" id="symRulesCard" style="display:none">
+        <h2><span class="dot"></span>路径替换规则 <span class="muted small" style="font-weight:400">（断链修复时按顺序尝试，命中且目标存在才替换）</span></h2>
+        <div id="symRulesList"></div>
+        <div class="form-row" style="margin-top:10px;display:flex;gap:8px;align-items:end;flex-wrap:wrap">
+          <div style="flex:1;min-width:220px"><label>从（原路径片段）</label><input id="symRuleFrom" placeholder="/d/Ai/Qwen4-35B-Models"></div>
+          <div style="flex:1;min-width:220px"><label>到（新路径片段）</label><input id="symRuleTo" placeholder="/d/AIStore/Qwen4-35B-Models"></div>
+          <button class="btn" onclick="symAddRule()">＋ 添加规则</button>
+          <button class="btn" onclick="symResetRules()">恢复默认</button>
+        </div>
+      </div>
+      <div class="grid cols-2">
+        <div class="card">
+          <h2><span class="dot"></span>扫描配置</h2>
+          <div class="form-row"><label>受管根目录（仅允许在此目录内写入软链接，默认 .strata-mirror）</label><input id="symRoot" value=".strata-mirror" placeholder="留空用项目内的 .strata-mirror"></div>
+          <div class="form-row"><label>状态</label><div id="symSummary" class="muted">尚未扫描</div></div>
+          <hr style="border:0;border-top:1px solid var(--border);margin:14px 0">
+          <h2><span class="dot"></span>新建软链接</h2>
+          <div class="form-row"><label>链接路径（相对受管根目录，或项目内绝对路径）</label><input id="symNewLink" placeholder="model/my-model.gguf"></div>
+          <div class="form-row"><label>目标路径（可指向任意已存在的模型文件/目录）</label><input id="symNewTarget" placeholder="/run/media/zhan/d/AIStore/Qwen4-35B-Models/...gguf"></div>
+          <div class="form-row checkbox"><input id="symForce" type="checkbox"><label for="symForce" style="margin:0">覆盖已存在的链接或文件</label></div>
+          <div class="form-row checkbox"><input id="symAllowBroken" type="checkbox"><label for="symAllowBroken" style="margin:0">允许目标暂不存在（强制创建断链）</label></div>
+          <button class="btn primary" onclick="symCreate()">创建软链接</button>
+        </div>
+        <div class="card">
+          <h2><span class="dot"></span>扫描结果 <span id="symCount" class="badge gray">0</span></h2>
+          <p class="muted small">断链会显示建议的新目标；点「修复」前系统会再次确认目标存在。</p>
+          <div style="max-height:520px;overflow:auto"><table id="symTable" style="font-size:12px"><thead><tr><th>链接</th><th>状态 / 目标</th><th>操作</th></tr></thead><tbody></tbody></table></div>
+        </div>
       </div>
     </section>
 
@@ -299,10 +335,33 @@ api_key  = lmrs-local（或你在设置里自定义的 token）</pre>
       <div><label>GPU 层数 ngl</label><input id="rtNgl" type="number" value="99"></div>
       <div><label>GPU 显存占比</label><input id="rtGpuMem" type="number" step="0.05" value="0.9"></div>
     </div>
-    <div class="form-row" style="margin-top:12px"><label>模型文件路径</label><input id="rtPath" placeholder="/path/to/model.gguf"></div>
+    <div class="form-row" id="rtPathRow"><label id="rtPathLabel">模型文件路径</label><input id="rtPath" placeholder="/path/to/model.gguf"></div>
+    <div id="rtProfileHint" class="profile-hint small muted mono" style="display:none;word-break:break-all"></div>
     <div class="form-row"><label>别名（逗号分隔）</label><input id="rtAliases" placeholder="qwen,default"></div>
     <div class="form-row"><label>额外变量（JSON，可选）</label><textarea id="rtExtra" placeholder='{"extra_args":"--no-mmap"}'></textarea></div>
     <div class="modal-foot"><button class="btn" onclick="closeModal('routeModal')">取消</button><button class="btn primary" onclick="saveRoute()">保存</button></div>
+  </div>
+</div>
+
+<!-- Strata profile JSON 编辑弹窗 -->
+<div class="modal-mask" id="profileModal">
+  <div class="modal" style="max-width:820px">
+    <h2 id="profileModalTitle">编辑 Strata 运行配置</h2>
+    <div class="small muted mono" id="profileModalPath" style="margin-bottom:8px;word-break:break-all"></div>
+    <details class="tuning-hints" style="margin-bottom:10px">
+      <summary style="cursor:pointer;color:var(--accent);font-size:13px">💡 修改指引：调速度/质量改哪几项？（点开看）</summary>
+      <div class="small muted" style="line-height:1.9;margin-top:8px">
+        <div><b>① 常调（速度与投机解码，改完需重启引擎生效）：</b></div>
+        <div>· <code>user_args</code> 里的 <code>--spec</code>（投机解码深度，各配置值为 4/5/6/8，越大通常越快、显存占用越高）</div>
+        <div>· <code>user_args</code> 里的 <code>--draft-conf</code>（草稿接受阈值，0.35/0.5/0.65，越低越激进）</div>
+        <div>· <code>drafting</code>：<code>"dflash2"</code> 启用 DFlash2 草稿加速，设为 <code>"off"</code> 则关闭</div>
+        <div style="margin-top:6px"><b>② 显存/上下文不够时才调：</b><code>args</code> 里的 <code>--max-context</code>（最大上下文）、<code>--kv-resident</code>（KV 常驻 token 数）、<code>--vram-reserve-mib</code>（显存预留）、<code>--kv</code>（KV 量化，如 int8）</div>
+        <div style="margin-top:6px"><b>③ 不要改（除非迁移模型文件）：</b>所有路径字段（<code>--pack</code>、<code>--native</code>、<code>--native-dense-gguf</code>、<code>--ple-gguf</code>、<code>--expert-profile</code>、<code>tokenizer</code>、<code>dflash2.pack</code>、<code>log</code>、<code>cwd</code>）、<code>port</code>（LMR 会用自己的路由端口覆盖）、以及 <code>exe.component</code> / <code>arch</code> / <code>model_name</code>（引擎与模型标识，改错引擎起不来）。</div>
+      </div>
+    </details>
+    <textarea id="profileContent" spellcheck="false" style="min-height:380px;font-family:monospace;font-size:12px"></textarea>
+    <div class="small muted" id="profileModalHint" style="margin-top:6px"></div>
+    <div class="modal-foot"><button class="btn" onclick="closeModal('profileModal')">取消</button><button class="btn primary" onclick="saveProfile()">保存到文件</button></div>
   </div>
 </div>
 

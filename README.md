@@ -1,6 +1,6 @@
 # LMR · Local Models Router
 
-> **当前版本：v1.1.1**。v1.0 对应仓库初始 main 快照（commit 3f2b41b），见 GitHub Releases。v1.1 在 v1.0 基础上新增 llama.cpp 并列网关、Strata/SePPia 引擎、运行时面板、路径便携化、单引擎全局约束等能力，并完成 Windows/macOS 适配审查；v1.1.1 将 seppia / Strata 提升为内置预设引擎。
+> **当前版本：v1.2.0**。v1.0 对应仓库初始 main 快照（commit 3f2b41b），见 GitHub Releases。v1.1 在 v1.0 基础上新增 llama.cpp 并列网关、Strata/SePPia 引擎、运行时面板、路径便携化、单引擎全局约束等能力，并完成 Windows/macOS 适配审查；v1.1.1 将 seppia / Strata 提升为内置预设引擎；v1.2.0 新增软链接管理页、Strata 运行配置在线编辑、路由一键导入模板（含 SePPia），并修复引擎状态不同步与本地代理绕过问题。
 
 ## 版本说明
 
@@ -9,6 +9,13 @@
   - **llama.cpp 并列网关**：8080 总管理入口 + 8005 llama 原生多模型入口；每模型由 llama 分配 5 位端口，切换时强制卸载旧模型（同时只加载一个），启动默认不加载任何模型。WebUI 通过 `8005/?model=<id>` 打开。详见「Llama 路由」节。
   - **Strata / SePPia 引擎适配器 + DFlash2/MTP 调优配置**：见 `examples/` 与「融合调优」节。
 - **v1.1.1**：`seppia` 与 `strata` 由自定义适配器提升为**内置预设引擎**（开箱即用，无需导入示例适配器）；示例文件保留作为路由配置参考。
+- **v1.2.0**：在 v1.1.1 基础上新增以下能力（均为本机 Web 控制台功能）：
+  - **路由一键导入模板（4 个，Linux 专用）**：在「路由配置」页下拉选择即生成新路由/运行配置，**不覆盖**已有路由或 profile，导入后在编辑弹窗确认再保存。模板：①Strata tuned（软连镜像）；②Strata uncensored（软连镜像）；③Strata uncensored（绝对路径）；④SePPia Qwen4 uncensored（DFlash2，内置适配器，无需 profile/软连）。端口自动避开已占用端口；软连模板仅在链接缺失时新建。模板模型路径基于 `/run/media/zhan/d` 挂载点，**Windows/macOS 需自行修改**。
+  - **软链接管理页**（侧边栏「软链接管理」）：扫描受管根目录下的软链接并标记断链；支持按「路径替换规则」把旧挂载点批量重指向新目录（一键修复全部断链），也支持新建/删除软链接。目录移动后无需改 profile 路径即可恢复模型。写入仅限受管根目录内，防止越界。
+  - **Strata 运行配置在线编辑**：路由编辑弹窗直接显示 `extra_vars.profile` 路径并可打开 JSON 编辑器；编辑页内置「💡 修改指引」，标明常调项（`--spec`、`--draft-conf`、`drafting`）、显存/上下文项与**不要改**的路径/端口/标识字段。保存走白名单（仅已配置的 strata profile）和原子写入。
+  - **引擎状态对账**：每次请求都核对内存 `_active` 与实际进程；启动中断后存活的引擎会被自动接管，进程退出则清除状态，修复「显存占用但面板显示未加载」。新增回归测试 `tests/reconcile_test.py`。
+  - **本地健康检查绕过代理**：`health_ok` 与请求转发显式禁用环境代理（Python urllib 不识别 `no_proxy` 的 CIDR 写法），避免 `127.0.0.1` 被代理导致健康检查假失败。
+  - **启动期扣减**：引擎启动失败/中途退出会停止子进程并清理状态，避免残留「假活跃」路由。
   - **运行时面板**：进程检测、显存统计、精确 PID 停止（Windows 改用 PowerShell CIM，不再依赖已移除的 `wmic`）。
   - **路径便携化**：模型根按平台自动候选、相对路径/旧挂载点重定位、切引擎前等待显存释放。
   - **跨平台适配**：Windows 启动器改用 `python -m lmr`（新增 `lmr/__main__.py`）；Windows 停止外部进程改用 `taskkill`；PEP604 注解改为兼容 Python 3.9+；CUDA 库路径仅 Unix 注入；内置模型根按平台派生。
@@ -155,7 +162,44 @@ print(client.chat.completions.create(
 
 ---
 
-## 5. 自定义引擎与 seppia / Strata 路由示例
+## 5. 路由一键导入模板与软链接管理（v1.2.0 新增）
+
+### 5.1 路由一键导入模板（Linux 专用）
+
+「路由配置」页顶部下拉框 ⏬ 提供 **4 个模板**，选中即新建路由（**不覆盖**已有路由或 profile），并在编辑弹窗中打开供你确认后再保存：
+
+| 模板 | 引擎 | 说明 |
+| --- | --- | --- |
+| Strata · tuned（软连镜像） | strata | 模型经 `.strata-mirror` 软链接引用；目录移动后可一键修复软链接 |
+| Strata · uncensored（软连镜像） | strata | 同上，uncensored 模型 |
+| Strata · uncensored（绝对路径） | strata | profile 直接引用 D 盘绝对路径，不建软链接 |
+| SePPia · Qwen4 uncensored（DFlash2） | seppia | 内置适配器，`drafter=dflash2`，无需 profile/软链接 |
+
+- 端口自动避开已占用端口；软连模板仅在链接缺失时新建。
+- 模板模型路径基于 `/run/media/zhan/d` 挂载点，**Windows/macOS 需自行修改路径与方式**（每个模板描述和路由页顶部均已标注）。
+- 后端：`lmr/route_templates.py` + `GET/POST /api/route-templates[/import]`。
+
+### 5.2 软链接管理（目录移动后快速恢复）
+
+侧边栏「软链接管理」页可扫描受管根目录下的软链接并标出断链：
+
+- **路径替换规则**：把旧挂载点前缀批量换成新目录，一键 `修复全部断链`；模型目录整体移动后无需改 profile 即可恢复。
+- 支持新建软链接（含 suggested 目标）与删除；写入严格限制在受管根目录内，防止越界。
+- 后端：`lmr/symlinks.py` + `/api/symlinks`（list/fix/fix-all/create/delete）与 `/api/symlinks/rules`。
+
+### 5.3 Strata 运行配置在线编辑
+
+路由编辑弹窗里，凡 `extra_vars.profile` 非空的路由都会显示「运行配置 JSON · 打开/编辑 JSON」按钮，点开即在页内编辑 profile。**编辑页内置「💡 修改指引」**：
+
+- 常调项：`--spec`、`--draft-conf`、`drafting`（投机解码相关）；
+- 显存/上下文相关项：按需微调；
+- **不要改**：路径/端口/标识等字段（改错会导致引擎加载失败）。
+
+保存走白名单（仅允许已配置的 strata profile 路径）并原子写入；在路由页点「启动」即重启对应引擎使其生效。
+
+---
+
+## 6. 自定义引擎与 seppia / Strata 路由示例
 
 任何暴露 OpenAI 兼容 API 的引擎，只要能"用一个命令带参数启动"，就能接入。步骤：
 
@@ -377,13 +421,13 @@ Agent 实测：
 
 ---
 
-## 6. 基准测试
+## 7. 基准测试
 
 "基准测试"页可选择路由 + 引擎，加入多个任务后后台执行。每个任务用同一段提示词做短生成，记录首 token 前的总耗时、生成 token 数和 **tok/s**，结果表格给出推荐（最快引擎）。测试过程会切换引擎，因此请逐个查看结果。
 
 ---
 
-## 7. 目录结构
+## 8. 目录结构
 
 ```
 local-models-router/
@@ -398,6 +442,8 @@ local-models-router/
 │   ├── process.py        # 跨平台进程管理（精确 PID）
 │   ├── portability.py    # 可移植性：多挂载点解析 + 显存等待（2026-12-10 新增）
 │   ├── stats.py          # 调用统计
+│   ├── symlinks.py       # 软链接管理（扫描/修复/新建/删除）＋路径替换规则
+│   ├── route_templates.py # 路由一键导入模板（Strata×3 + SePPia×1，Linux 专用）
 │   ├── gateway.py        # 路由网关 + Web API + 基准测试
 │   └── web/              # Web 控制台（无构建）
 │       ├── index.html
@@ -414,6 +460,6 @@ local-models-router/
 └── README.md
 ```
 
-## 8. 隐私与说明
+## 9. 隐私与说明
 
 所有数据只存在本机；不上传任何模型或提示词。引擎与模型的安装/许可由用户自行负责。LMR 仅做进程编排与 API 转发。

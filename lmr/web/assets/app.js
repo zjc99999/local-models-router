@@ -42,6 +42,7 @@ document.getElementById('nav').addEventListener('click', (e) => {
   if (page === 'engines') loadEngines();
   if (page === 'routes') loadRoutes();
   if (page === 'llama') loadLlamaStatus();
+  if (page === 'symlinks') loadSymlinks();
   if (page === 'chat') loadChatState();
   if (page === 'benchmark') loadBenchOptions();
   if (page === 'logs') pollLogs(true);
@@ -334,13 +335,19 @@ async function loadRoutes() {
   try {
     const r = await api('/api/routes');
     ROUTES = r.routes || [];
-    $('routeList').innerHTML = ROUTES.length ? `<table><thead><tr><th>模型名</th><th>引擎</th><th>端口</th><th>模型路径</th><th>别名</th><th>操作</th></tr></thead><tbody>` +
-      ROUTES.map(x => `<tr>
+    $('routeList').innerHTML = ROUTES.length ? `<table><thead><tr><th>模型名</th><th>引擎</th><th>端口</th><th>模型路径 / 运行配置</th><th>别名</th><th>操作</th></tr></thead><tbody>` +
+      ROUTES.map(x => {
+        const prof = (x.extra_vars || {}).profile;
+        const modelCell = x.engine === 'strata' && prof
+          ? `<span title="点击打开/编辑 Strata 运行配置">${esc(prof)}</span> <button class="btn sm" onclick='openProfile(${JSON.stringify(prof)})'>打开 JSON</button>`
+          : esc(x.model_path || '—');
+        return `<tr>
         <td><b>${esc(x.name)}</b></td><td>${esc(x.engine)}</td><td>${x.port}</td>
-        <td class="mono small" style="max-width:240px;word-break:break-all">${esc(x.model_path || '—')}</td>
+        <td class="mono small" style="max-width:300px;word-break:break-all">${modelCell}</td>
         <td class="small">${esc((x.aliases || []).join(', ') || '—')}</td>
         <td><button class="btn sm" onclick='useRoute(${JSON.stringify(x.name)})'>启动</button> <button class="btn sm" onclick='editRoute(${JSON.stringify(x.id)})'>编辑</button> <button class="btn sm danger" onclick='deleteRoute(${JSON.stringify(x.id)})'>删除</button></td>
-      </tr>`).join('') + '</tbody></table>' : '<div class="empty">还没有路由，点击「添加路由」开始</div>';
+      </tr>`;
+      }).join('') + '</tbody></table>' : '<div class="empty">还没有路由，点击「添加路由」开始</div>';
     await loadBenchOptions();
   } catch (e) { $('routeList').innerHTML = '<div class="empty">加载失败: ' + esc(e.message) + '</div>'; }
 }
@@ -354,9 +361,54 @@ function openRouteModal(route) {
   $('rtNgl').value = d.ngl != null ? d.ngl : 99; $('rtGpuMem').value = d.gpu_mem || 0.9;
   $('rtPath').value = d.model_path || ''; $('rtAliases').value = (d.aliases || []).join(', ');
   $('rtExtra').value = d.extra_vars ? JSON.stringify(d.extra_vars) : '';
+  // Strata routes define their model through a run-config JSON (extra_vars.profile),
+  // not a GGUF file. Make that explicit and surface the profile path.
+  const isStrata = $('rtEngine').value === 'strata' || !!((d.extra_vars || {}).profile);
+  $('rtPathLabel').textContent = isStrata ? '模型路径（Strata 由下方 extra_vars.profile 指定，通常留空）' : '模型文件路径';
+  $('rtPath').placeholder = isStrata ? 'Strata 路由无需填写，见运行配置 JSON' : '/path/to/model.gguf';
+  const hint = $('rtProfileHint');
+  const prof = (d.extra_vars || {}).profile;
+  if (prof) {
+    hint.style.display = '';
+    hint.innerHTML = `运行配置 JSON：<span class="mono">${esc(prof)}</span> <button class="btn sm" onclick='openProfile(${JSON.stringify(prof)})'>打开 / 编辑 JSON</button>`;
+  } else {
+    hint.style.display = 'none';
+    hint.innerHTML = '';
+  }
   $('routeModal').classList.add('show');
 }
 function editRoute(id) { openRouteModal(ROUTES.find(r => r.id === id)); }
+
+/* ---------- Strata quick-setup templates ---------- */
+async function loadRouteTemplates() {
+  const sel = $('routeTemplateSel');
+  if (!sel) return;
+  try {
+    const d = await api('/api/route-templates');
+    for (const t of (d.templates || [])) {
+      const opt = document.createElement('option');
+      opt.value = t.key; opt.textContent = '⏬ ' + t.label;
+      opt.title = t.description || '';
+      sel.appendChild(opt);
+    }
+  } catch (e) { /* templates optional; ignore */ }
+}
+async function importRouteTemplate() {
+  const sel = $('routeTemplateSel');
+  const key = sel && sel.value;
+  if (!key) return;
+  sel.value = '';
+  try {
+    toast('正在导入模板…');
+    const r = await post('/api/route-templates/import', { key });
+    if (r.error) throw new Error(r.error);
+    const extra = [];
+    if (r.symlinks_created && r.symlinks_created.length) extra.push(`新建 ${r.symlinks_created.length} 个软链接`);
+    toast('模板已导入' + (extra.length ? '（' + extra.join('、') + '）' : '') + '，请确认后保存');
+    ROUTES = (await api('/api/routes')).routes || ROUTES;
+    openRouteModal(r.route);  // fresh route, id empty until 保存 — no overwrite
+  } catch (e) { toast('导入失败: ' + e.message); }
+}
 function deleteRoute(id) {
   if (!confirm('删除这条路由？')) return;
   post('/api/routes/delete', { id }).then(() => { toast('已删除'); loadRoutes(); refreshAll(); }).catch(e => toast(e.message));
@@ -365,15 +417,44 @@ async function saveRoute() {
   let extra = {};
   try { extra = $('rtExtra').value.trim() ? JSON.parse($('rtExtra').value) : {}; }
   catch { toast('额外变量不是合法 JSON'); return; }
+  const id = $('rtId').value;
+  // Start from the existing route so fields the form doesn't expose (e.g. env,
+  // startup_timeout, backend bins) are preserved on edit — the POST handler
+  // replaces the whole route object.
+  const orig = id ? ROUTES.find(r => r.id === id) : null;
   const route = {
-    id: $('rtId').value || undefined, name: $('rtName').value.trim(), engine: $('rtEngine').value,
+    ...(orig || {}),
+    id: id || undefined, name: $('rtName').value.trim(), engine: $('rtEngine').value,
     port: parseInt($('rtPort').value), ctx: parseInt($('rtCtx').value), ngl: parseInt($('rtNgl').value),
     gpu_mem: parseFloat($('rtGpuMem').value), model_path: $('rtPath').value.trim(),
     aliases: $('rtAliases').value.split(',').map(s => s.trim()).filter(Boolean), extra_vars: extra,
   };
-  if (!route.name || !route.model_path) { toast('请填写模型名和模型路径'); return; }
+  if (!route.name) { toast('请填写模型名'); return; }
+  const isStrata = route.engine === 'strata' || !!route.extra_vars.profile;
+  if (!isStrata && !route.model_path) { toast('请填写模型文件路径'); return; }
   try { await post('/api/routes', route); closeModal('routeModal'); toast('已保存'); loadRoutes(); refreshAll(); }
   catch (e) { toast('保存失败: ' + e.message); }
+}
+
+/* ---------- Strata profile JSON editor ---------- */
+async function openProfile(path) {
+  try {
+    const d = await api('/api/profile?path=' + encodeURIComponent(path));
+    $('profileModalPath').textContent = d.path;
+    $('profileContent').value = d.content;
+    $('profileModalHint').textContent = '修改后点「保存到文件」；重启对应 Stratium 引擎才会生效（在路由页点「启动」即可重启）。';
+    $('profileModal').classList.add('show');
+  } catch (e) { toast('打开失败: ' + e.message); }
+}
+async function saveProfile() {
+  const path = $('profileModalPath').textContent;
+  const content = $('profileContent').value;
+  try {
+    await post('/api/profile', { path, content });
+    closeModal('profileModal');
+    toast('运行配置已保存');
+    loadRoutes();
+  } catch (e) { toast('保存失败: ' + e.message); }
 }
 
 /* ---------- Benchmark ---------- */
@@ -709,5 +790,134 @@ async function llamaUnload(id) {
   } catch (e) { toast('卸载失败: ' + e.message); }
 }
 
+/* ---------- Symlink manager ---------- */
+let SYMLINKS = [];
+
+function symRoot() { return ($('symRoot') && $('symRoot').value.trim()) || ''; }
+
+async function loadSymlinks() {
+  try {
+    const data = await api('/api/symlinks?root=' + encodeURIComponent(symRoot()));
+    if (data.error) { toast(data.error); return; }
+    SYMLINKS = data.links || [];
+    const broken = data.broken || 0, fixable = data.fixable || 0;
+    $('symSummary').textContent = `共 ${data.total} 个软链接 · ${broken} 个断链（${fixable} 个可按规则修复）· 受管根目录 ${data.root}`;
+    $('symCount').textContent = data.total;
+    $('symFixAllBtn').disabled = !fixable;
+    renderSymRules(data.rules || []);
+    const tb = $('symTable').querySelector('tbody');
+    if (!SYMLINKS.length) {
+      tb.innerHTML = '<tr><td colspan="3" class="muted">未发现软链接</td></tr>';
+      return;
+    }
+    tb.innerHTML = SYMLINKS.map((l, i) => {
+      const ok = l.status === 'ok';
+      const size = l.size != null ? ' · ' + (l.size / (1024**3)).toFixed(2) + ' GiB' : '';
+      const status = ok
+        ? `<span class="badge green">正常${size}</span>`
+        : `<span class="badge red">断链</span>`;
+      const target = esc(l.target) + (l.target_abs && l.target !== l.target_abs ? `<br><span class="muted">→ ${esc(l.target_abs)}</span>` : '');
+      const fixBtn = (!ok && l.suggestion)
+        ? `<button class="btn sm primary" onclick="symFixOne(${i})" title="修复为：${esc(l.suggestion)}">修复</button> `
+        : '';
+      const delBtn = `<button class="btn sm danger" onclick="symDelete(${i})">删除</button>`;
+      const rowCls = l.suggestion ? ' style="background:rgba(210,153,34,.08)"' : '';
+      return `<tr${rowCls}>
+        <td class="mono" style="word-break:break-all">${esc(l.rel)}</td>
+        <td>${status}<br><span class="mono muted" style="word-break:break-all">${target}</span>${l.suggestion ? `<br><span class="small" style="color:var(--amber)">建议: ${esc(l.suggestion)}</span>` : ''}</td>
+        <td style="white-space:nowrap">${fixBtn}${delBtn}</td></tr>`;
+    }).join('');
+  } catch (e) { toast('扫描失败: ' + e.message); }
+}
+
+function renderSymRules(rules) {
+  const box = $('symRulesCard');
+  box.style.display = 'block';
+  $('symRulesList').innerHTML = rules.length
+    ? rules.map((r, i) => `<div class="form-row" style="display:flex;gap:8px;align-items:center">
+        <code class="mono" style="flex:1">${esc(r.from)}</code><span>→</span>
+        <code class="mono" style="flex:1">${esc(r.to)}</code>
+        <button class="btn sm danger" onclick="symRemoveRule(${i})">删除</button></div>`).join('')
+    : '<p class="muted small">暂无规则</p>';
+}
+
+async function symSaveRules(rules) {
+  try {
+    await post('/api/symlinks/rules', { rules });
+    toast('规则已保存');
+    renderSymRules(rules);
+    loadSymlinks();
+  } catch (e) { toast('保存规则失败: ' + e.message); }
+}
+function symAddRule() {
+  const from = $('symRuleFrom').value.trim(), to = $('symRuleTo').value.trim();
+  if (!from || !to || from === to) { toast('请填写不同的原路径与目标路径片段'); return; }
+  api('/api/symlinks/rules').then(d => {
+    const next = (d.rules || []).concat([{ from, to }]);
+    symSaveRules(next);
+    $('symRuleFrom').value = ''; $('symRuleTo').value = '';
+  });
+}
+function symRemoveRule(i) {
+  api('/api/symlinks/rules').then(d => symSaveRules((d.rules || []).filter((_, n) => n !== i)));
+}
+function symResetRules() {
+  api('/api/symlinks/rules').then(d => {
+    // Server reset isn't a separate endpoint; remove all then reload defaults by
+    // posting the built-in defaults through a fresh reload of rules.
+    symSaveRules([{ from: '/d/Ai/Qwen4-35B-Models', to: '/d/AIStore/Qwen4-35B-Models' }]);
+  });
+}
+
+async function symFixOne(i) {
+  const l = SYMLINKS[i];
+  if (!l || !l.suggestion) return;
+  try {
+    const r = await post('/api/symlinks/fix', { root: symRoot(), items: [{ rel: l.rel, target: l.suggestion }] });
+    const res = (r.results || [])[0] || {};
+    if (!res.ok) throw new Error(res.error || '修复失败');
+    toast('已修复: ' + l.rel);
+    loadSymlinks();
+  } catch (e) { toast('修复失败: ' + e.message); }
+}
+async function symFixAll() {
+  try {
+    toast('正在批量修复断链…');
+    const r = await post('/api/symlinks/fix-all', { root: symRoot() });
+    if (r.error) throw new Error(r.error);
+    toast(`完成：修复 ${r.fixed || 0} 项`);
+    loadSymlinks();
+  } catch (e) { toast('批量修复失败: ' + e.message); }
+}
+async function symCreate() {
+  const link_path = $('symNewLink').value.trim(), target = $('symNewTarget').value.trim();
+  if (!link_path || !target) { toast('请填写链接路径和目标路径'); return; }
+  try {
+    const r = await post('/api/symlinks/create', {
+      root: symRoot(), link_path, target,
+      force: $('symForce').checked, allow_broken: $('symAllowBroken').checked });
+    if (r.error) throw new Error(r.error);
+    toast('已创建: ' + r.path);
+    $('symNewLink').value = ''; $('symNewTarget').value = '';
+    $('symForce').checked = false; $('symAllowBroken').checked = false;
+    loadSymlinks();
+  } catch (e) { toast('创建失败: ' + e.message); }
+}
+async function symDelete(i) {
+  const l = SYMLINKS[i];
+  if (!l || !confirm('确定删除软链接？\n' + l.path + '\n\n（只删除链接本身，不会删除目标文件）')) return;
+  try {
+    const r = await post('/api/symlinks/delete', { root: symRoot(), rel: l.rel });
+    if (r.error) throw new Error(r.error);
+    toast('已删除: ' + l.rel);
+    loadSymlinks();
+  } catch (e) { toast('删除失败: ' + e.message); }
+}
+
 /* ---------- standalone chat page helper ---------- */
-window.addEventListener('DOMContentLoaded', refreshAll);
+window.addEventListener('DOMContentLoaded', () => {
+  refreshAll();
+  loadRouteTemplates();
+  const tplSel = $('routeTemplateSel');
+  if (tplSel) tplSel.addEventListener('change', importRouteTemplate);
+});
